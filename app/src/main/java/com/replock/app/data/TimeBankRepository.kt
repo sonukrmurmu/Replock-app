@@ -2,8 +2,10 @@ package com.replock.app.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -23,6 +25,21 @@ import java.time.format.DateTimeFormatter
  *
  * Uses Jetpack DataStore Preferences for atomic, coroutine-friendly persistence.
  */
+
+/**
+ * Today's workout log and streak, shown on the home screen.
+ *
+ * @property unlocksToday Goal unlocks completed today (drives the escalating cost).
+ * @property todayTotalReps Reps of any exercise completed today.
+ * @property todayPlankSeconds Seconds of valid plank hold today.
+ * @property currentStreakDays Consecutive days with at least one unlock (0 if broken).
+ */
+data class DailyFitnessStats(
+    val unlocksToday: Int = 0,
+    val todayTotalReps: Int = 0,
+    val todayPlankSeconds: Int = 0,
+    val currentStreakDays: Int = 0
+)
 
 // Top-level extension property — creates a single DataStore instance per process
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "time_bank")
@@ -53,6 +70,14 @@ class TimeBankRepository(private val context: Context) {
         val DAILY_EARNED_SECONDS = longPreferencesKey("daily_earned_seconds")
         val DAILY_EARNED_DATE = stringPreferencesKey("daily_earned_date")
         val LAST_EMERGENCY_DATE = stringPreferencesKey("last_emergency_date")
+
+        // Fitness log (all reset together when the stats date changes)
+        val STATS_DATE = stringPreferencesKey("stats_date")
+        val UNLOCKS_TODAY = intPreferencesKey("unlocks_today")
+        val TODAY_TOTAL_REPS = intPreferencesKey("today_total_reps")
+        val TODAY_PLANK_SECONDS = intPreferencesKey("today_plank_seconds")
+        val STREAK_DAYS = intPreferencesKey("current_streak_days")
+        val LAST_STREAK_DATE = stringPreferencesKey("last_streak_date")
     }
 
     private val dateFormatter = DateTimeFormatter.ISO_LOCAL_DATE
@@ -178,5 +203,95 @@ class TimeBankRepository(private val context: Context) {
             }
         }
         return granted
+    }
+
+    // ── Fitness Log & Escalating Unlock Cost ────────────────────────────
+
+    /**
+     * True if the stored daily counters belong to an earlier day and should reset.
+     *
+     * Only resets when the clock is trusted (automatic date & time on, see [ClockGuard])
+     * and the date moved FORWARD; otherwise moving the date by hand would reset the
+     * escalating unlock cost.
+     */
+    private fun isNewStatsDay(prefs: Preferences, today: LocalDate): Boolean {
+        val stored = prefs[Keys.STATS_DATE]?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            ?: return true
+        return today.isAfter(stored) && ClockGuard.isClockTrusted(context)
+    }
+
+    val fitnessStats: Flow<DailyFitnessStats> = context.dataStore.data.map { prefs ->
+        val today = LocalDate.now()
+        val newDay = isNewStatsDay(prefs, today)
+        val lastStreak = prefs[Keys.LAST_STREAK_DATE]?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+        val streakAlive = lastStreak != null && !lastStreak.isBefore(today.minusDays(1))
+        DailyFitnessStats(
+            unlocksToday = if (newDay) 0 else prefs[Keys.UNLOCKS_TODAY] ?: 0,
+            todayTotalReps = if (newDay) 0 else prefs[Keys.TODAY_TOTAL_REPS] ?: 0,
+            todayPlankSeconds = if (newDay) 0 else prefs[Keys.TODAY_PLANK_SECONDS] ?: 0,
+            currentStreakDays = if (streakAlive) prefs[Keys.STREAK_DAYS] ?: 0 else 0
+        )
+    }
+
+    /** Resets the daily counters inside an edit block when the day has rolled over. */
+    private fun rollStatsDay(prefs: MutablePreferences) {
+        val today = LocalDate.now()
+        if (isNewStatsDay(prefs, today)) {
+            prefs[Keys.STATS_DATE] = today.format(dateFormatter)
+            prefs[Keys.UNLOCKS_TODAY] = 0
+            prefs[Keys.TODAY_TOTAL_REPS] = 0
+            prefs[Keys.TODAY_PLANK_SECONDS] = 0
+        }
+    }
+
+    suspend fun recordReps(count: Int) {
+        if (count <= 0) return
+        context.dataStore.edit { prefs ->
+            rollStatsDay(prefs)
+            prefs[Keys.TODAY_TOTAL_REPS] = (prefs[Keys.TODAY_TOTAL_REPS] ?: 0) + count
+        }
+    }
+
+    suspend fun recordPlankSeconds(seconds: Int) {
+        if (seconds <= 0) return
+        context.dataStore.edit { prefs ->
+            rollStatsDay(prefs)
+            prefs[Keys.TODAY_PLANK_SECONDS] = (prefs[Keys.TODAY_PLANK_SECONDS] ?: 0) + seconds
+        }
+    }
+
+    /**
+     * Records one completed goal: adds [rewardSeconds] to the Time Bank (and daily earned
+     * log), increments unlocksToday and updates the streak, all in one atomic edit.
+     * Returns the new unlocksToday.
+     */
+    suspend fun completeUnlock(rewardSeconds: Long): Int {
+        var unlocks = 0
+        context.dataStore.edit { prefs ->
+            rollStatsDay(prefs)
+            val today = LocalDate.now()
+
+            val current = prefs[Keys.EARNED_SECONDS] ?: 0L
+            prefs[Keys.EARNED_SECONDS] = (current + rewardSeconds).coerceAtLeast(0L)
+            val todayStr = today.format(dateFormatter)
+            val dailyEarned = if (prefs[Keys.DAILY_EARNED_DATE] == todayStr) {
+                prefs[Keys.DAILY_EARNED_SECONDS] ?: 0L
+            } else 0L
+            prefs[Keys.DAILY_EARNED_SECONDS] = dailyEarned + rewardSeconds
+            prefs[Keys.DAILY_EARNED_DATE] = todayStr
+
+            unlocks = (prefs[Keys.UNLOCKS_TODAY] ?: 0) + 1
+            prefs[Keys.UNLOCKS_TODAY] = unlocks
+
+            val lastStreak = prefs[Keys.LAST_STREAK_DATE]?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            when {
+                lastStreak == today -> Unit // already counted today
+                lastStreak == today.minusDays(1) ->
+                    prefs[Keys.STREAK_DAYS] = (prefs[Keys.STREAK_DAYS] ?: 0) + 1
+                else -> prefs[Keys.STREAK_DAYS] = 1
+            }
+            prefs[Keys.LAST_STREAK_DATE] = todayStr
+        }
+        return unlocks
     }
 }

@@ -55,7 +55,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.replock.app.data.DailyFitnessStats
+import com.replock.app.domain.UnlockCost
 import com.replock.app.service.RepLockDeviceAdminReceiver
+import com.replock.app.ui.workout.ExerciseType
 import com.replock.app.ui.theme.BlockedRed
 import com.replock.app.ui.theme.TimeBankGreen
 import com.replock.app.ui.theme.TimeBankGreenDark
@@ -76,6 +79,7 @@ fun DashboardScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val isEmergencyAvailable by viewModel.isEmergencyAvailableToday.collectAsStateWithLifecycle()
     val protection by viewModel.protection.collectAsStateWithLifecycle()
+    val fitness by viewModel.fitnessStats.collectAsStateWithLifecycle()
     var showEmergencyDialog by remember { mutableStateOf(false) }
     val context = LocalContext.current
 
@@ -140,6 +144,39 @@ fun DashboardScreen(
         ) {
             Spacer(modifier = Modifier.height(16.dp))
 
+            // ── Permission Health Check (ColorOS / realme) ──────────────
+            val missing = buildList {
+                if (!state.isBlockerEnabled) add(HealthItem.ACCESSIBILITY)
+                if (!protection.uninstallProtected) add(HealthItem.DEVICE_ADMIN)
+                if (!protection.canDrawOverlays) add(HealthItem.OVERLAY)
+                if (!protection.batteryUnrestricted) add(HealthItem.BATTERY)
+            }
+            if (protection.checked && missing.isNotEmpty()) {
+                PermissionHealthBanner(
+                    missing = missing,
+                    onFixNow = {
+                        when (missing.first()) {
+                            HealthItem.ACCESSIBILITY -> context.startActivity(
+                                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                            HealthItem.DEVICE_ADMIN -> context.startActivity(
+                                RepLockDeviceAdminReceiver.buildActivationIntent(context)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                            HealthItem.OVERLAY -> context.startActivity(
+                                Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:${context.packageName}")
+                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                            HealthItem.BATTERY -> context.openBatterySettings()
+                        }
+                    }
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+
             // ── Blocker Status Banner ───────────────────────────────────
             BlockerStatusCard(
                 isEnabled = state.isBlockerEnabled,
@@ -197,7 +234,7 @@ fun DashboardScreen(
             Spacer(modifier = Modifier.height(16.dp))
 
             // ── Exercise Placeholder Card ───────────────────────────────
-            ExercisePlaceholderCard(onStartWorkout = onNavigateToWorkout)
+            ExercisePlaceholderCard(stats = fitness, onStartWorkout = onNavigateToWorkout)
 
             Spacer(modifier = Modifier.height(16.dp))
 
@@ -219,6 +256,60 @@ fun DashboardScreen(
             }
 
             Spacer(modifier = Modifier.height(32.dp))
+        }
+    }
+}
+
+// ── Permission Health Banner ────────────────────────────────────────────
+
+private enum class HealthItem(val label: String) {
+    ACCESSIBILITY("Accessibility"),
+    DEVICE_ADMIN("Device admin"),
+    OVERLAY("Display over apps"),
+    BATTERY("Unrestricted battery")
+}
+
+@Composable
+private fun PermissionHealthBanner(
+    missing: List<HealthItem>,
+    onFixNow: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = BlockedRed.copy(alpha = 0.18f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Default.Warning,
+                contentDescription = null,
+                tint = BlockedRed,
+                modifier = Modifier.size(22.dp)
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Protection off",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = BlockedRed
+                )
+                Text(
+                    text = missing.joinToString(" • ") { it.label },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f)
+                )
+            }
+            Button(
+                onClick = onFixNow,
+                colors = ButtonDefaults.buttonColors(containerColor = BlockedRed)
+            ) {
+                Text("Fix Now")
+            }
         }
     }
 }
@@ -493,6 +584,7 @@ private fun BlockedAppsCard(
 
 @Composable
 private fun ExercisePlaceholderCard(
+    stats: DailyFitnessStats,
     onStartWorkout: () -> Unit
 ) {
     Card(
@@ -522,13 +614,33 @@ private fun ExercisePlaceholderCard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Exercise rate descriptions
-            val exercises = listOf(
-                "\uD83D\uDCAA Push-up" to "1 rep = 1 min",
-                "\uD83E\uDDD8 Plank" to "1 min hold = 1 min",
-                "\uD83C\uDFCB\uFE0F Sit-up" to "1 rep = 1 min",
-                "\uD83E\uDD38 Pull-up" to "1 rep = 1 min"
+            // Today's log + streak
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                FitnessStat(value = "${stats.todayTotalReps}", label = "reps today")
+                FitnessStat(value = "${stats.todayPlankSeconds}s", label = "plank today")
+                FitnessStat(value = "${stats.currentStreakDays}\uD83D\uDD25", label = "day streak")
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Text(
+                text = "Next unlock (+${UnlockCost.UNLOCK_REWARD_SECONDS / 60} min) — pick any one:",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
             )
+
+            // Escalating cost: +5 reps / +10 s for every unlock already earned today
+            val exercises = listOf(
+                ExerciseType.PUSHUP to "\uD83D\uDCAA Push-up",
+                ExerciseType.SQUAT to "\uD83C\uDFCB\uFE0F Squat",
+                ExerciseType.PULLUP to "\uD83E\uDD38 Pull-up",
+                ExerciseType.PLANK to "\uD83E\uDDD8 Plank"
+            ).map { (type, name) ->
+                name to UnlockCost.formatTarget(type, UnlockCost.effectiveTarget(type, stats.unlocksToday))
+            }
 
             exercises.forEach { (name, rate) ->
                 Row(
@@ -559,5 +671,22 @@ private fun ExercisePlaceholderCard(
                 Text("Start Workout")
             }
         }
+    }
+}
+
+@Composable
+private fun FitnessStat(value: String, label: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold,
+            color = TimeBankGreen
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+        )
     }
 }

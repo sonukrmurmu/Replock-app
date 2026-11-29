@@ -6,6 +6,7 @@ import android.provider.Settings
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.replock.app.data.ClockGuard
+import com.replock.app.data.DailyFitnessStats
 import com.replock.app.data.TimeBankRepository
 import com.replock.app.service.AppBlockerService
 import com.replock.app.service.RepLockDeviceAdminReceiver
@@ -59,7 +60,10 @@ data class ProtectionState(
     val uninstallProtected: Boolean = false,
     val batteryUnrestricted: Boolean = false,
     val clockTrusted: Boolean = false,
-    val canUnlockSettings: Boolean = false
+    val canUnlockSettings: Boolean = false,
+    val canDrawOverlays: Boolean = false,
+    /** False until the first ON_RESUME check finishes (avoids a false alarm on launch). */
+    val checked: Boolean = false
 )
 
 /**
@@ -94,6 +98,14 @@ class DashboardViewModel(
 
     private val _protection = MutableStateFlow(ProtectionState())
     val protection: StateFlow<ProtectionState> = _protection.asStateFlow()
+
+    /** Today's reps / plank / unlocks and the current streak. */
+    val fitnessStats: StateFlow<DailyFitnessStats> = repository.fitnessStats
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = DailyFitnessStats()
+        )
 
     val isEmergencyAvailableToday: StateFlow<Boolean> = repository.isEmergencyAvailableToday
         .stateIn(
@@ -131,7 +143,9 @@ class DashboardViewModel(
                 uninstallProtected = RepLockDeviceAdminReceiver.isActive(appContext),
                 batteryUnrestricted = power?.isIgnoringBatteryOptimizations(appContext.packageName) == true,
                 clockTrusted = ClockGuard.isClockTrusted(appContext),
-                canUnlockSettings = TimeBankRepository.isUnblockWindowOpen(appContext) || nothingBlockedYet
+                canUnlockSettings = TimeBankRepository.isUnblockWindowOpen(appContext) || nothingBlockedYet,
+                canDrawOverlays = Settings.canDrawOverlays(appContext),
+                checked = true
             )
         }
     }

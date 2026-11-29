@@ -1,10 +1,17 @@
 package com.replock.app.ui.workout
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.SystemClock
+import android.speech.tts.TextToSpeech
+import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -42,23 +49,27 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.components.containers.Landmark
 import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
@@ -67,15 +78,20 @@ import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
 import com.replock.app.RepLockApplication
+import com.replock.app.data.DailyFitnessStats
+import com.replock.app.domain.CoachCue
 import com.replock.app.domain.ExerciseCounter
+import com.replock.app.domain.SkeletonPoint
+import com.replock.app.domain.UnlockCost
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
+import kotlin.math.max
 
 enum class ExerciseType(val displayName: String, val rateLabel: String) {
-    PUSHUP("Push-up", "1 rep = 1 min"),
-    PLANK("Plank", "1 min = 1 min"),
-    SQUAT("Squat", "1 rep = 1 min"),
-    PULLUP("Pull-up", "1 rep = 1 min")
+    PUSHUP("Push-up", "goal = +10 min"),
+    PLANK("Plank", "goal = +10 min"),
+    SQUAT("Squat", "goal = +10 min"),
+    PULLUP("Pull-up", "goal = +10 min")
 }
 
 /** One pose-detector result: 2D image landmarks, 3D world landmarks and frame aspect (w / h). */
@@ -85,11 +101,41 @@ private class PoseFrame(
     val imageAspect: Float
 )
 
+/** Torso, arms and legs. */
 private val POSE_CONNECTIONS = listOf(
-    11 to 12, 11 to 13, 13 to 15, 12 to 14, 14 to 16,
-    11 to 23, 12 to 24, 23 to 24,
-    23 to 25, 25 to 27, 24 to 26, 26 to 28
+    11 to 12, 11 to 23, 12 to 24, 23 to 24,          // torso
+    11 to 13, 13 to 15, 12 to 14, 14 to 16,          // arms
+    23 to 25, 25 to 27, 24 to 26, 26 to 28           // legs
 )
+
+private val SKELETON_GOOD = Color(0xFF00E676)
+private val SKELETON_WARN = Color(0xFFFFB300)
+
+private const val TTS_COOLDOWN_MS = 3500L
+private const val CUE_PERSIST_MS = 2000L
+private const val PLANK_TICK_EVERY_S = 5
+
+/** Spoken-cue timing state (plain holder: it must not trigger recomposition). */
+private class CueTracker {
+    var cue: CoachCue? = null
+    var sinceMs = 0L
+    var lastSpokenMs = -TTS_COOLDOWN_MS
+}
+
+private fun Context.findActivity(): Activity? {
+    var ctx: Context? = this
+    while (ctx is ContextWrapper) {
+        if (ctx is Activity) return ctx
+        ctx = ctx.baseContext
+    }
+    return null
+}
+
+private fun CoachCue.phrase(): String = when (this) {
+    CoachCue.STEP_BACK -> "Step back, full body in frame"
+    CoachCue.GO_LOWER -> "Go lower"
+    CoachCue.HOLD_STEADY -> "Hold steady"
+}
 
 @Composable
 fun WorkoutScreen(
@@ -120,15 +166,60 @@ fun WorkoutScreen(
         }
     }
 
+    // ── Keep the screen awake while working out ─────────────────────────
+    DisposableEffect(Unit) {
+        val window = context.findActivity()?.window
+        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
+
+    // ── Audio: beeps + spoken cues ──────────────────────────────────────
+    val toneGenerator = remember {
+        runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, 85) }.getOrNull()
+    }
+    val ttsReady = remember { mutableStateOf(false) }
+    val tts = remember {
+        TextToSpeech(context.applicationContext) { status ->
+            ttsReady.value = status == TextToSpeech.SUCCESS
+        }
+    }
+    val cueTracker = remember { CueTracker() }
+    DisposableEffect(Unit) {
+        onDispose {
+            toneGenerator?.release()
+            tts.stop()
+            tts.shutdown()
+        }
+    }
+
+    fun speak(text: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (!ttsReady.value || now - cueTracker.lastSpokenMs < TTS_COOLDOWN_MS) return
+        cueTracker.lastSpokenMs = now
+        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "replock-cue")
+    }
+
+    // ── Goals: escalating daily unlock cost ─────────────────────────────
+    val stats by repository.fitnessStats.collectAsStateWithLifecycle(initialValue = DailyFitnessStats())
+
     var selectedExercise by remember { mutableStateOf(ExerciseType.PUSHUP) }
-    var lensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_FRONT) }
-    var landmarks by remember { mutableStateOf<List<NormalizedLandmark>>(emptyList()) }
+    var useFrontCamera by remember { mutableStateOf(true) }
+    var skeleton by remember { mutableStateOf<List<SkeletonPoint>>(emptyList()) }
+    var isFormValid by remember { mutableStateOf(false) }
+    var frameAspect by remember { mutableFloatStateOf(1f) }
     var repsCount by remember { mutableIntStateOf(0) }
     var plankSeconds by remember { mutableIntStateOf(0) }
     var sessionEarnedSeconds by remember { mutableLongStateOf(0L) }
     var statusText by remember { mutableStateOf("Loading AI Pose Model...") }
     var formFeedback by remember { mutableStateOf("") }
     var debugStatus by remember { mutableStateOf("") }
+    /** Reps (or plank seconds) already spent on earlier unlocks this session. */
+    var progressBase by remember { mutableIntStateOf(0) }
+    var unlockInFlight by remember { mutableStateOf(false) }
+
+    val target = UnlockCost.effectiveTarget(selectedExercise, stats.unlocksToday)
+    val isPlank = selectedExercise == ExerciseType.PLANK
+    val progress = ((if (isPlank) plankSeconds else repsCount) - progressBase).coerceAtLeast(0)
 
     val exerciseCounter = remember { ExerciseCounter(ExerciseType.PUSHUP) }
 
@@ -136,8 +227,64 @@ fun WorkoutScreen(
         exerciseCounter.reset(selectedExercise)
         repsCount = 0
         plankSeconds = 0
+        progressBase = 0
+        skeleton = emptyList()
         statusText = "Ready for ${selectedExercise.displayName}"
         debugStatus = exerciseCounter.debugStatus
+    }
+
+    val onFrame: (PoseFrame) -> Unit = { frame ->
+        val feedback = exerciseCounter.processLandmarks(
+            frame.landmarks,
+            frame.worldLandmarks,
+            frame.imageAspect
+        )
+        skeleton = exerciseCounter.skeleton
+        isFormValid = exerciseCounter.isFormValid
+        frameAspect = exerciseCounter.frameAspect
+        debugStatus = exerciseCounter.debugStatus
+        statusText = feedback.statusText
+        formFeedback = feedback.formFeedback
+
+        // Rep beeps + daily log
+        val newReps = feedback.reps - repsCount
+        if (newReps > 0) {
+            toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+            coroutineScope.launch { repository.recordReps(newReps) }
+        }
+        val newPlank = feedback.plankSeconds - plankSeconds
+        if (newPlank > 0) {
+            if (feedback.plankSeconds / PLANK_TICK_EVERY_S > plankSeconds / PLANK_TICK_EVERY_S) {
+                toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 40) // soft tick
+            }
+            coroutineScope.launch { repository.recordPlankSeconds(newPlank) }
+        }
+        repsCount = feedback.reps
+        plankSeconds = feedback.plankSeconds
+
+        // Goal reached → one fixed-reward unlock; the next goal is 5 reps / 10 s harder
+        val done = if (selectedExercise == ExerciseType.PLANK) feedback.plankSeconds else feedback.reps
+        if (!unlockInFlight && done - progressBase >= target) {
+            unlockInFlight = true
+            progressBase = done
+            sessionEarnedSeconds += UnlockCost.UNLOCK_REWARD_SECONDS
+            toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP2, 400)
+            coroutineScope.launch {
+                repository.completeUnlock(UnlockCost.UNLOCK_REWARD_SECONDS)
+                unlockInFlight = false
+            }
+        }
+
+        // Spoken cues: lock-in right away, corrections only once they persist for 2 s
+        val now = SystemClock.elapsedRealtime()
+        if (feedback.lockedInNow) speak("Locked in, begin")
+        if (feedback.cue != cueTracker.cue) {
+            cueTracker.cue = feedback.cue
+            cueTracker.sinceMs = now
+        } else {
+            val cue = feedback.cue
+            if (cue != null && now - cueTracker.sinceMs >= CUE_PERSIST_MS) speak(cue.phrase())
+        }
     }
 
     Surface(
@@ -171,26 +318,8 @@ fun WorkoutScreen(
         } else {
             Box(modifier = Modifier.fillMaxSize()) {
                 PoseCameraPreview(
-                    lensFacing = lensFacing,
-                    onLandmarksDetected = { frame ->
-                        landmarks = frame.landmarks
-                        val feedback = exerciseCounter.processLandmarks(
-                            frame.landmarks,
-                            frame.worldLandmarks,
-                            frame.imageAspect
-                        )
-                        debugStatus = exerciseCounter.debugStatus
-                        repsCount = feedback.reps
-                        plankSeconds = feedback.plankSeconds
-                        statusText = feedback.statusText
-                        formFeedback = feedback.formFeedback
-                        if (feedback.earnedSecondsDelta > 0L) {
-                            sessionEarnedSeconds += feedback.earnedSecondsDelta
-                            coroutineScope.launch {
-                                repository.addEarnedSeconds(feedback.earnedSecondsDelta)
-                            }
-                        }
-                    },
+                    useFrontCamera = useFrontCamera,
+                    onLandmarksDetected = onFrame,
                     onModelReady = { statusText = "Step back so your full body is visible" },
                     onError = { msg -> statusText = msg },
                     modifier = Modifier.fillMaxSize()
@@ -198,8 +327,10 @@ fun WorkoutScreen(
 
                 // Live Skeleton Overlay
                 PoseSkeletonOverlay(
-                    landmarks = landmarks,
-                    isFrontCamera = lensFacing == CameraSelector.LENS_FACING_FRONT,
+                    points = skeleton,
+                    isFormValid = isFormValid,
+                    frameAspect = frameAspect,
+                    mirrorX = useFrontCamera,
                     modifier = Modifier.fillMaxSize()
                 )
 
@@ -224,16 +355,12 @@ fun WorkoutScreen(
                             style = MaterialTheme.typography.titleMedium,
                             color = Color.White
                         )
-                        IconButton(
-                            onClick = {
-                                lensFacing = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
-                                    CameraSelector.LENS_FACING_BACK
-                                } else {
-                                    CameraSelector.LENS_FACING_FRONT
-                                }
-                            }
-                        ) {
-                            Icon(Icons.Default.Cameraswitch, contentDescription = "Switch Camera", tint = Color.White)
+                        IconButton(onClick = { useFrontCamera = !useFrontCamera }) {
+                            Icon(
+                                Icons.Default.Cameraswitch,
+                                contentDescription = if (useFrontCamera) "Switch to rear camera" else "Switch to front camera",
+                                tint = Color.White
+                            )
                         }
                     }
 
@@ -255,13 +382,13 @@ fun WorkoutScreen(
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = debugStatus,
-                            color = if (debugStatus.endsWith("| OK")) Color(0xFF4ADE80) else Color(0xFFFFD700),
+                            color = if (debugStatus.endsWith("| OK")) SKELETON_GOOD else SKELETON_WARN,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
                             lineHeight = 14.sp,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(50))
+                                .background(Color(0xE6000000), RoundedCornerShape(50))
                                 .padding(horizontal = 12.dp, vertical = 4.dp)
                         )
                     }
@@ -280,15 +407,16 @@ fun WorkoutScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        val primaryStat = if (selectedExercise == ExerciseType.PLANK) {
-                            "Plank: ${plankSeconds}s"
-                        } else {
-                            "Reps: $repsCount"
-                        }
+                        val unit = if (isPlank) "s" else " reps"
                         Text(
-                            text = "$primaryStat   •   Earned: +${sessionEarnedSeconds / 60}m${sessionEarnedSeconds % 60}s",
+                            text = "Goal: $progress / $target$unit  →  +${UnlockCost.UNLOCK_REWARD_SECONDS / 60} min",
                             style = MaterialTheme.typography.titleMedium,
                             color = Color(0xFF4ADE80)
+                        )
+                        Text(
+                            text = "Earned this session: +${sessionEarnedSeconds / 60} min   •   Unlocks today: ${stats.unlocksToday}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.LightGray
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
@@ -311,42 +439,50 @@ fun WorkoutScreen(
     }
 }
 
+/**
+ * Draws the smoothed skeleton over the preview. The preview uses FILL_CENTER, so the
+ * analysed frame is scaled to cover the view and cropped; points are mapped the same way.
+ */
 @Composable
 private fun PoseSkeletonOverlay(
-    landmarks: List<NormalizedLandmark>,
-    isFrontCamera: Boolean,
+    points: List<SkeletonPoint>,
+    isFormValid: Boolean,
+    frameAspect: Float,
+    mirrorX: Boolean,
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier) {
-        if (landmarks.size < 29) return@Canvas
+        if (points.size < 29) return@Canvas
+
+        val aspect = if (frameAspect > 0f) frameAspect else 1f
+        val scale = max(size.width / aspect, size.height)
+        val drawnW = aspect * scale
+        val drawnH = scale
+        val offsetX = (size.width - drawnW) / 2f
+        val offsetY = (size.height - drawnH) / 2f
 
         fun point(index: Int): Offset {
-            val lm = landmarks[index]
-            val x = if (isFrontCamera) (1f - lm.x()) * size.width else lm.x() * size.width
-            val y = lm.y() * size.height
-            return Offset(x, y)
+            val p = points[index]
+            val x = if (mirrorX) 1f - p.x else p.x
+            return Offset(offsetX + x * drawnW, offsetY + p.y * drawnH)
         }
 
+        val lineColor = if (isFormValid) SKELETON_GOOD else SKELETON_WARN
         for ((startIdx, endIdx) in POSE_CONNECTIONS) {
-            val sVis = landmarks[startIdx].visibility().orElse(0f)
-            val eVis = landmarks[endIdx].visibility().orElse(0f)
-            if (sVis > 0.4f && eVis > 0.4f) {
+            if (points[startIdx].visible && points[endIdx].visible) {
                 drawLine(
-                    color = Color(0xFF4ADE80),
+                    color = lineColor,
                     start = point(startIdx),
                     end = point(endIdx),
-                    strokeWidth = 6f
+                    strokeWidth = 7f,
+                    cap = StrokeCap.Round
                 )
             }
         }
 
         for (i in 11..28) {
-            if (landmarks[i].visibility().orElse(0f) > 0.4f) {
-                drawCircle(
-                    color = Color.White,
-                    radius = 8f,
-                    center = point(i)
-                )
+            if (points[i].visible) {
+                drawCircle(color = Color.White, radius = 8f, center = point(i))
             }
         }
     }
@@ -354,7 +490,7 @@ private fun PoseSkeletonOverlay(
 
 @Composable
 private fun PoseCameraPreview(
-    lensFacing: Int,
+    useFrontCamera: Boolean,
     onLandmarksDetected: (PoseFrame) -> Unit,
     onModelReady: () -> Unit,
     onError: (String) -> Unit,
@@ -364,6 +500,10 @@ private fun PoseCameraPreview(
     val lifecycleOwner = LocalLifecycleOwner.current
     val mainExecutor = remember { ContextCompat.getMainExecutor(context) }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+
+    // The landmarker is created once; always forward to the latest callbacks
+    val currentOnLandmarks by rememberUpdatedState(onLandmarksDetected)
+    val currentOnError by rememberUpdatedState(onError)
 
     val previewView = remember {
         PreviewView(context).apply {
@@ -375,8 +515,8 @@ private fun PoseCameraPreview(
     val poseLandmarker = remember {
         createPoseLandmarker(
             context = context,
-            onResult = { frame -> mainExecutor.execute { onLandmarksDetected(frame) } },
-            onError = { err -> mainExecutor.execute { onError(err) } }
+            onResult = { frame -> mainExecutor.execute { currentOnLandmarks(frame) } },
+            onError = { err -> mainExecutor.execute { currentOnError(err) } }
         )
     }
 
@@ -391,7 +531,7 @@ private fun PoseCameraPreview(
         }
     }
 
-    DisposableEffect(lifecycleOwner, lensFacing, poseLandmarker) {
+    DisposableEffect(lifecycleOwner, useFrontCamera, poseLandmarker) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         var cameraProvider: ProcessCameraProvider? = null
 
@@ -412,15 +552,25 @@ private fun PoseCameraPreview(
                 detectPoseFrame(imageProxy, poseLandmarker)
             }
 
-            val selector = CameraSelector.Builder()
-                .requireLensFacing(lensFacing)
-                .build()
+            val selector = if (useFrontCamera) {
+                CameraSelector.DEFAULT_FRONT_CAMERA
+            } else {
+                CameraSelector.DEFAULT_BACK_CAMERA
+            }
 
             try {
                 provider.unbindAll()
-                provider.bindToLifecycle(lifecycleOwner, selector, preview, imageAnalysis)
+                val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview, imageAnalysis)
+
+                // Low-light boost: +2 EV steps, clamped to what the camera supports
+                val exposure = camera.cameraInfo.exposureState
+                if (exposure.isExposureCompensationSupported) {
+                    val range = exposure.exposureCompensationRange
+                    val clampedIndex = 2.coerceIn(range.lower, range.upper)
+                    camera.cameraControl.setExposureCompensationIndex(clampedIndex)
+                }
             } catch (e: Exception) {
-                onError("Camera bind failed: ${e.message}")
+                currentOnError("Camera bind failed: ${e.message}")
             }
         }, mainExecutor)
 
@@ -436,7 +586,7 @@ private fun PoseCameraPreview(
 }
 
 private fun createPoseLandmarker(
-    context: android.content.Context,
+    context: Context,
     onResult: (PoseFrame) -> Unit,
     onError: (String) -> Unit
 ): PoseLandmarker? {
@@ -454,7 +604,8 @@ private fun createPoseLandmarker(
             .setMinTrackingConfidence(0.5f)
             .setResultListener { result, input ->
                 val firstPose = result.landmarks().firstOrNull() ?: emptyList()
-                val firstWorld = result.worldLandmarks().firstOrNull()
+                // Empty world landmarks → ExerciseCounter falls back to 2D angles
+                val firstWorld = result.worldLandmarks().firstOrNull()?.takeIf { it.isNotEmpty() }
                 val aspect = if (input != null && input.height > 0) {
                     input.width.toFloat() / input.height.toFloat()
                 } else 1f
