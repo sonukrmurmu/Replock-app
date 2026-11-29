@@ -1,0 +1,8 @@
+
+# Ignore compiled APKs and Gradle build outputs
+*.apk
+*.aab
+build/
+app/build/
+app/release/
+.gradle/
