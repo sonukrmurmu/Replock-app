@@ -53,11 +53,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.tasks.components.containers.Landmark
 import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.core.Delegate
@@ -74,6 +77,13 @@ enum class ExerciseType(val displayName: String, val rateLabel: String) {
     SQUAT("Squat", "1 rep = 1 min"),
     PULLUP("Pull-up", "1 rep = 1 min")
 }
+
+/** One pose-detector result: 2D image landmarks, 3D world landmarks and frame aspect (w / h). */
+private class PoseFrame(
+    val landmarks: List<NormalizedLandmark>,
+    val worldLandmarks: List<Landmark>?,
+    val imageAspect: Float
+)
 
 private val POSE_CONNECTIONS = listOf(
     11 to 12, 11 to 13, 13 to 15, 12 to 14, 14 to 16,
@@ -118,6 +128,7 @@ fun WorkoutScreen(
     var sessionEarnedSeconds by remember { mutableLongStateOf(0L) }
     var statusText by remember { mutableStateOf("Loading AI Pose Model...") }
     var formFeedback by remember { mutableStateOf("") }
+    var debugStatus by remember { mutableStateOf("") }
 
     val exerciseCounter = remember { ExerciseCounter(ExerciseType.PUSHUP) }
 
@@ -126,6 +137,7 @@ fun WorkoutScreen(
         repsCount = 0
         plankSeconds = 0
         statusText = "Ready for ${selectedExercise.displayName}"
+        debugStatus = exerciseCounter.debugStatus
     }
 
     Surface(
@@ -160,9 +172,14 @@ fun WorkoutScreen(
             Box(modifier = Modifier.fillMaxSize()) {
                 PoseCameraPreview(
                     lensFacing = lensFacing,
-                    onLandmarksDetected = { detected ->
-                        landmarks = detected
-                        val feedback = exerciseCounter.processLandmarks(detected)
+                    onLandmarksDetected = { frame ->
+                        landmarks = frame.landmarks
+                        val feedback = exerciseCounter.processLandmarks(
+                            frame.landmarks,
+                            frame.worldLandmarks,
+                            frame.imageAspect
+                        )
+                        debugStatus = exerciseCounter.debugStatus
                         repsCount = feedback.reps
                         plankSeconds = feedback.plankSeconds
                         statusText = feedback.statusText
@@ -231,6 +248,22 @@ fun WorkoutScreen(
                                 label = { Text(exercise.displayName) }
                             )
                         }
+                    }
+
+                    // Live detection telemetry (view | state | angle | drop | confidence | reason)
+                    if (debugStatus.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = debugStatus,
+                            color = if (debugStatus.endsWith("| OK")) Color(0xFF4ADE80) else Color(0xFFFFD700),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(50))
+                                .padding(horizontal = 12.dp, vertical = 4.dp)
+                        )
                     }
                 }
 
@@ -322,7 +355,7 @@ private fun PoseSkeletonOverlay(
 @Composable
 private fun PoseCameraPreview(
     lensFacing: Int,
-    onLandmarksDetected: (List<NormalizedLandmark>) -> Unit,
+    onLandmarksDetected: (PoseFrame) -> Unit,
     onModelReady: () -> Unit,
     onError: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -342,7 +375,7 @@ private fun PoseCameraPreview(
     val poseLandmarker = remember {
         createPoseLandmarker(
             context = context,
-            onResult = { list -> mainExecutor.execute { onLandmarksDetected(list) } },
+            onResult = { frame -> mainExecutor.execute { onLandmarksDetected(frame) } },
             onError = { err -> mainExecutor.execute { onError(err) } }
         )
     }
@@ -404,7 +437,7 @@ private fun PoseCameraPreview(
 
 private fun createPoseLandmarker(
     context: android.content.Context,
-    onResult: (List<NormalizedLandmark>) -> Unit,
+    onResult: (PoseFrame) -> Unit,
     onError: (String) -> Unit
 ): PoseLandmarker? {
     fun buildWithDelegate(delegate: Delegate): PoseLandmarker {
@@ -419,9 +452,13 @@ private fun createPoseLandmarker(
             .setMinPoseDetectionConfidence(0.5f)
             .setMinPosePresenceConfidence(0.5f)
             .setMinTrackingConfidence(0.5f)
-            .setResultListener { result, _ ->
+            .setResultListener { result, input ->
                 val firstPose = result.landmarks().firstOrNull() ?: emptyList()
-                onResult(firstPose)
+                val firstWorld = result.worldLandmarks().firstOrNull()
+                val aspect = if (input != null && input.height > 0) {
+                    input.width.toFloat() / input.height.toFloat()
+                } else 1f
+                onResult(PoseFrame(firstPose, firstWorld, aspect))
             }
             .setErrorListener { e ->
                 onError("Pose error: ${e.message}")

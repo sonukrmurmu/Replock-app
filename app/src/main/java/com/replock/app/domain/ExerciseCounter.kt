@@ -1,460 +1,511 @@
 package com.replock.app.domain
 
 import android.os.SystemClock
+import com.google.mediapipe.tasks.components.containers.Landmark
 import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
 import com.replock.app.ui.workout.ExerciseType
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.atan2
+import kotlin.math.sqrt
 
 data class ExerciseFeedback(
     val reps: Int = 0,
     val plankSeconds: Int = 0,
     val statusText: String = "Step back so your full body is visible",
     val formFeedback: String = "",
-    val earnedSecondsDelta: Long = 0L
+    val earnedSecondsDelta: Long = 0L,
+    val debugStatus: String = ""
 )
 
+/** Camera orientation relative to the body, classified every frame. */
+enum class ViewAngle { FRONT, SIDE_OR_45 }
+
+/**
+ * Multi-angle rep counter (Front, 45° and Side camera placement).
+ *
+ * Pipeline per frame:
+ *  1. Visibility gate (>= 0.50) + best-side chain selection (both sides averaged when
+ *     both chains are >= 0.70, i.e. a front view).
+ *  2. Per-landmark EMA smoothing (alpha 0.45), reset after > 400 ms without tracking.
+ *  3. View classification: shoulderWidth / torsoLength >= 0.65 → FRONT, else SIDE_OR_45.
+ *  4. Joint angles from 3D world landmarks when available (2D aspect-corrected fallback),
+ *     plus torso-normalised vertical displacement for front views where depth flattens.
+ *  5. READY ⇄ TARGET state machine with 80 ms debounce; a rep counts on TARGET → READY.
+ */
 class ExerciseCounter(private var exerciseType: ExerciseType) {
 
     companion object {
-        /** Minimum inFrameLikelihood for all required landmarks */
-        private const val CONFIDENCE_GATE = 0.75f
+        private const val VIS_GATE = 0.50f
+        private const val FRONT_CHAIN_VIS = 0.70f
+        private const val EMA_ALPHA = 0.45f
+        private const val TRACK_LOST_RESET_MS = 400L
+        private const val DEBOUNCE_MS = 80L
+        private const val PLANK_GRACE_MS = 250L
+        private const val PLANK_MAX_FRAME_GAP_MS = 500L
+        private const val FRONT_VIEW_RATIO = 0.65f
+        /** Front view: hips may sit at most this many shoulder-widths below the shoulders
+         *  (an upright standing person is ~1.3–1.6), so standing can't fake push-ups/planks. */
+        private const val FRONT_PRONE_MAX_HIP_DROP = 1.0f
+        /** Front view: how close to the baseline counts as "back at the start". */
+        private const val FRONT_RETURN_DROP = 0.10f
+        private const val REP_REWARD_SECONDS = 60L
 
-        /** Outer 5% frame edge — reject landmarks in this zone */
-        private const val EDGE_MARGIN = 0.05f
-
-        /** EMA smoothing factor for joint angles */
-        private const val EMA_ALPHA = 0.35f
-
-        /** Minimum hold duration in ms for rep debounce */
-        private const val HOLD_MS = 250L
+        // Landmark indices (left, right)
+        private val SHOULDER = 11 to 12
+        private val ELBOW = 13 to 14
+        private val WRIST = 15 to 16
+        private val HIP = 23 to 24
+        private val KNEE = 25 to 26
+        private val ANKLE = 27 to 28
     }
 
-    // ---- State ----
+    private enum class Side { LEFT, RIGHT, BOTH }
+    private enum class Phase { IDLE, READY, TARGET }
+    private enum class RefPoint { SHOULDER, HIP }
+
+    /** Rep thresholds. targetBelow = angle must DROP to targetAngle (push-up, squat, pull-up all do). */
+    private data class RepSpec(
+        val vertex: Pair<Int, Int>,
+        val proximal: Pair<Int, Int>,
+        val distal: Pair<Int, Int>,
+        val readyAngle: Double,
+        val targetAngle: Double,
+        val frontDrop: Float,
+        /** +1: target is lower on screen (push-up/squat); -1: higher (pull-up). */
+        val dropSign: Int,
+        val ref: RefPoint
+    )
+
+    private class Pt(var x: Float, var y: Float, var z: Float)
+
+    // ---- Public telemetry ----
+    /** "<VIEW> | <STATE> | Ang:<angle>° | Drop:<normDrop> | Conf:<conf> | <OK or reject reason>" */
+    var debugStatus: String = "— | IDLE | Ang:—° | Drop:— | Conf:— | Waiting for pose"
+        private set
+
+    // ---- Counters ----
     private var reps = 0
     private var plankSeconds = 0
-    private var lastPlankTickMs: Long? = null
+    private var plankActiveMs = 0L
+    private var plankLastFrameMs: Long? = null
+    private var plankLastGoodMs: Long? = null
 
-    // Rep state machine: IDLE -> DOWN_HELD -> counted
-    // Push-up / Squat: UP -> DOWN (held 250ms) -> UP = +1
-    // Pull-up: DOWN -> UP (held 250ms) -> DOWN = +1
-    private enum class RepPhase { IDLE, UP, DOWN, HOLD_DOWN, HOLD_UP }
-    private var repPhase = RepPhase.IDLE
-    private var holdStartMs: Long = 0L
+    // ---- Rep state machine ----
+    private var phase = Phase.IDLE
+    private var pendingPhase: Phase? = null
+    private var pendingSinceMs = 0L
+    private var startY: Float? = null
 
-    // EMA-smoothed angles (keyed by joint name for multi-angle tracking)
-    private val smoothedAngles = mutableMapOf<String, Double>()
+    // ---- Smoothing ----
+    private var smooth2d: Array<Pt>? = null
+    private var smooth3d: Array<Pt>? = null
+    private var lastValidMs: Long = -1L
 
     fun reset(newType: ExerciseType) {
         exerciseType = newType
         reps = 0
         plankSeconds = 0
-        lastPlankTickMs = null
-        repPhase = RepPhase.IDLE
-        holdStartMs = 0L
-        smoothedAngles.clear()
+        plankActiveMs = 0L
+        plankLastFrameMs = null
+        plankLastGoodMs = null
+        phase = Phase.IDLE
+        pendingPhase = null
+        startY = null
+        smooth2d = null
+        smooth3d = null
+        lastValidMs = -1L
+        debugStatus = "— | IDLE | Ang:—° | Drop:— | Conf:— | Waiting for pose"
     }
 
-    fun processLandmarks(landmarks: List<NormalizedLandmark>): ExerciseFeedback {
+    /**
+     * @param landmarks 2D normalized image landmarks (required).
+     * @param worldLandmarks 3D metric landmarks from PoseLandmarkerResult.worldLandmarks(), if available.
+     * @param imageAspect frame width / height, used to undo the x/y scaling of normalized coords.
+     */
+    fun processLandmarks(
+        landmarks: List<NormalizedLandmark>,
+        worldLandmarks: List<Landmark>? = null,
+        imageAspect: Float = 1f,
+        timestampMs: Long = SystemClock.elapsedRealtime()
+    ): ExerciseFeedback {
         if (landmarks.size < 33) {
-            lastPlankTickMs = null
-            return ExerciseFeedback(reps, plankSeconds, "Full body not detected",
-                "Step back — full body not visible", 0L)
+            return reject(timestampMs, null, 0.0, 0f, 0f, "No pose detected",
+                "Step back — full body not visible")
         }
 
+        // ---- Smoothing (reset after tracking loss) ----
+        if (lastValidMs >= 0 && timestampMs - lastValidMs > TRACK_LOST_RESET_MS) {
+            smooth2d = null
+            smooth3d = null
+            pendingPhase = null
+        }
+        lastValidMs = timestampMs
+
+        val aspect = if (imageAspect > 0f) imageAspect else 1f
+        val p2 = smooth(smooth2d, 33) { i ->
+            val lm = landmarks[i]
+            Pt(lm.x() * aspect, lm.y(), 0f)
+        }.also { smooth2d = it }
+        val p3: Array<Pt>? = if (worldLandmarks != null && worldLandmarks.size >= 33) {
+            smooth(smooth3d, 33) { i ->
+                val lm = worldLandmarks[i]
+                Pt(lm.x(), lm.y(), lm.z())
+            }.also { smooth3d = it }
+        } else {
+            smooth3d = null
+            null
+        }
+        val vis = FloatArray(33) { i ->
+            landmarks[i].visibility().orElse(landmarks[i].presence().orElse(0f))
+        }
+
+        // ---- View classification ----
+        val midShoulder = mid(p2[SHOULDER.first], p2[SHOULDER.second])
+        val midHip = mid(p2[HIP.first], p2[HIP.second])
+        val torsoLength = dist2(midShoulder, midHip)
+        if (torsoLength < 1e-3f) {
+            return reject(timestampMs, null, 0.0, 0f, 0f, "Torso not measurable",
+                "Step back — full body not visible")
+        }
+        val shoulderWidth = dist2(p2[SHOULDER.first], p2[SHOULDER.second])
+        val viewRatio = shoulderWidth / torsoLength
+        val view = if (viewRatio >= FRONT_VIEW_RATIO) ViewAngle.FRONT else ViewAngle.SIDE_OR_45
+
+        // ---- Best-side chain selection ----
+        val chain = chainFor(exerciseType)
+        val leftConf = chain.map { vis[it.first] }.average().toFloat()
+        val rightConf = chain.map { vis[it.second] }.average().toFloat()
+        val leftOk = chain.all { vis[it.first] >= VIS_GATE }
+        val rightOk = chain.all { vis[it.second] >= VIS_GATE }
+        val side = when {
+            leftConf >= FRONT_CHAIN_VIS && rightConf >= FRONT_CHAIN_VIS && leftOk && rightOk -> Side.BOTH
+            leftOk && (leftConf >= rightConf || !rightOk) -> Side.LEFT
+            rightOk -> Side.RIGHT
+            else -> null
+        }
+        val conf = when (side) {
+            Side.BOTH -> (leftConf + rightConf) / 2f
+            Side.LEFT -> leftConf
+            Side.RIGHT -> rightConf
+            null -> maxOf(leftConf, rightConf)
+        }
+        if (side == null) {
+            return reject(timestampMs, view, 0.0, 0f, conf,
+                "Low visibility L%.2f R%.2f".format(leftConf, rightConf),
+                "Move so your ${chainLabel(exerciseType)} are clearly visible")
+        }
+
+        val ctx = Frame(p2, p3, vis, side, view, midShoulder, midHip, torsoLength, shoulderWidth, conf, timestampMs)
         return when (exerciseType) {
-            ExerciseType.PUSHUP -> processPushup(landmarks)
-            ExerciseType.PLANK -> processPlank(landmarks)
-            ExerciseType.SQUAT -> processSquat(landmarks)
-            ExerciseType.PULLUP -> processPullup(landmarks)
+            ExerciseType.PUSHUP -> processPushup(ctx)
+            ExerciseType.SQUAT -> processSquat(ctx)
+            ExerciseType.PULLUP -> processPullup(ctx)
+            ExerciseType.PLANK -> processPlank(ctx)
         }
     }
 
-    // ==================== PUSH-UP ====================
-    private fun processPushup(lm: List<NormalizedLandmark>): ExerciseFeedback {
-        // Required landmarks: shoulders (11,12), elbows (13,14), wrists (15,16), hips (23,24), knees (25,26) or ankles (27,28)
-        val side = bestSide(lm)
-        val shoulder = lm[if (side) 11 else 12]
-        val elbow = lm[if (side) 13 else 14]
-        val wrist = lm[if (side) 15 else 16]
-        val hip = lm[if (side) 23 else 24]
-        val knee = lm[if (side) 25 else 26]
-        val ankle = lm[if (side) 27 else 28]
+    private class Frame(
+        val p2: Array<Pt>,
+        val p3: Array<Pt>?,
+        val vis: FloatArray,
+        val side: Side,
+        val view: ViewAngle,
+        val midShoulder: Pt,
+        val midHip: Pt,
+        val torsoLength: Float,
+        val shoulderWidth: Float,
+        val conf: Float,
+        val now: Long
+    )
 
-        // Confidence gate
-        val required = listOf(shoulder, elbow, wrist, hip)
-        if (!passConfidenceGate(required)) {
-            return feedback("Move closer — key joints not visible")
+    // ==================== REP EXERCISES ====================
+
+    private val pushupSpec = RepSpec(ELBOW, SHOULDER, WRIST, 145.0, 105.0, 0.28f, +1, RefPoint.SHOULDER)
+    private val squatSpec = RepSpec(KNEE, HIP, ANKLE, 155.0, 105.0, 0.32f, +1, RefPoint.HIP)
+    private val pullupSpec = RepSpec(ELBOW, SHOULDER, WRIST, 145.0, 95.0, 0.28f, -1, RefPoint.SHOULDER)
+
+    private fun processPushup(f: Frame): ExerciseFeedback {
+        val wristY = sideY(f, WRIST)
+        val shoulderY = sideY(f, SHOULDER)
+        val guard = when {
+            wristY <= shoulderY -> "Hands must be on the ground"
+            f.view == ViewAngle.SIDE_OR_45 && !torsoNearHorizontal(f, 45.0) -> "Get horizontal for push-ups"
+            f.view == ViewAngle.SIDE_OR_45 && bodyLineAngle(f) < 140.0 ->
+                "Straighten your body (${bodyLineAngle(f).toInt()}°)"
+            f.view == ViewAngle.FRONT && hipDropInShoulderWidths(f) > FRONT_PRONE_MAX_HIP_DROP ->
+                "Get into push-up position"
+            else -> null
         }
-        // Edge guard on shoulder, hip, wrist
-        if (isInEdgeZone(shoulder) || isInEdgeZone(hip) || isInEdgeZone(wrist)) {
-            return feedback("Step back — full body not visible")
+        return runRepMachine(f, pushupSpec, guard, "Go down", "Push up!")
+    }
+
+    private fun processSquat(f: Frame): ExerciseFeedback {
+        val guard = if (f.midShoulder.y >= f.midHip.y) "Stand upright for squats" else null
+        return runRepMachine(f, squatSpec, guard, "Go down", "Stand up!")
+    }
+
+    private fun processPullup(f: Frame): ExerciseFeedback {
+        val guard = if (sideY(f, WRIST) >= sideY(f, SHOULDER)) {
+            "Grab the bar — wrists must be above shoulders"
+        } else null
+        return runRepMachine(f, pullupSpec, guard, "Pull chin above bar!", "Lower all the way down")
+    }
+
+    private fun runRepMachine(
+        f: Frame,
+        spec: RepSpec,
+        guard: String?,
+        readyPrompt: String,
+        targetPrompt: String
+    ): ExerciseFeedback {
+        val angle = jointAngle(f, spec.proximal, spec.vertex, spec.distal)
+        val refY = if (spec.ref == RefPoint.SHOULDER) f.midShoulder.y else f.midHip.y
+        val base = startY
+        val normDrop = if (base != null) (refY - base) / f.torsoLength else 0f
+        val signedDrop = normDrop * spec.dropSign
+
+        if (guard != null) {
+            pendingPhase = null
+            return emit(f, angle, normDrop, guard, guard, 0L)
         }
 
-        // Posture guard: torso must be within ±35° of horizontal
-        val midShoulderY = (lm[11].y() + lm[12].y()) / 2f
-        val midHipY = (lm[23].y() + lm[24].y()) / 2f
-        val midShoulderX = (lm[11].x() + lm[12].x()) / 2f
-        val midHipX = (lm[23].x() + lm[24].x()) / 2f
-        val torsoAngle = Math.toDegrees(
-            atan2((midHipY - midShoulderY).toDouble(), (midHipX - midShoulderX).toDouble())
-        )
-        if (abs(torsoAngle) > 35.0 && abs(torsoAngle - 180.0) > 35.0 && abs(torsoAngle + 180.0) > 35.0) {
-            repPhase = RepPhase.IDLE
-            return feedback("Get horizontal for push-ups")
+        val atReady = angle >= spec.readyAngle
+        val atTarget = angle <= spec.targetAngle ||
+            (f.view == ViewAngle.FRONT && base != null && signedDrop >= spec.frontDrop)
+        val backToStart = atReady ||
+            (f.view == ViewAngle.FRONT && base != null && phase == Phase.TARGET && abs(normDrop) <= FRONT_RETURN_DROP)
+
+        // Baseline is captured while holding the ready/top (or dead-hang) position
+        if (atReady && phase != Phase.TARGET) startY = refY
+
+        val candidate = when (phase) {
+            Phase.IDLE -> if (atReady) Phase.READY else null
+            Phase.READY -> if (atTarget) Phase.TARGET else null
+            Phase.TARGET -> if (backToStart) Phase.READY else null
         }
 
-        // Body line: shoulder-hip-ankle (or knee if ankle not visible) >= 140°
-        val bodyLineAngle = if (passConfidenceGate(listOf(ankle)) && !isInEdgeZone(ankle)) {
-            ema("bodyLine", angleDeg(shoulder, hip, ankle))
-        } else {
-            ema("bodyLine", angleDeg(shoulder, hip, knee))
-        }
-        if (bodyLineAngle < 140.0) {
-            repPhase = RepPhase.IDLE
-            return feedback("Straighten your body — hips too high/low (${bodyLineAngle.toInt()}°)")
-        }
-
-        // Wrists must be below shoulders (y increases downward)
-        if (wrist.y() <= shoulder.y()) {
-            repPhase = RepPhase.IDLE
-            return feedback("Hands must be on the ground")
-        }
-
-        // Elbow angle with EMA smoothing
-        val elbowAngle = ema("elbow", angleDeg(shoulder, elbow, wrist))
-        val nowMs = SystemClock.elapsedRealtime()
         var delta = 0L
-
-        when (repPhase) {
-            RepPhase.IDLE, RepPhase.UP -> {
-                if (elbowAngle >= 155.0) {
-                    repPhase = RepPhase.UP
-                }
-                if (elbowAngle <= 95.0 && repPhase == RepPhase.UP) {
-                    repPhase = RepPhase.HOLD_DOWN
-                    holdStartMs = nowMs
-                }
-            }
-            RepPhase.HOLD_DOWN -> {
-                if (elbowAngle > 95.0) {
-                    // Broke out of down before hold completed
-                    if (elbowAngle >= 155.0) {
-                        repPhase = RepPhase.UP
-                    } else {
-                        repPhase = RepPhase.UP
-                    }
-                } else if (nowMs - holdStartMs >= HOLD_MS) {
-                    repPhase = RepPhase.DOWN
-                }
-            }
-            RepPhase.DOWN -> {
-                if (elbowAngle >= 155.0) {
-                    reps++
-                    delta = 60L
-                    repPhase = RepPhase.UP
-                }
-            }
-            else -> repPhase = RepPhase.IDLE
+        val previous = phase
+        if (debounce(candidate, f.now) && previous == Phase.TARGET && phase == Phase.READY) {
+            reps++
+            delta = REP_REWARD_SECONDS
+            startY = refY
         }
 
-        val status = when (repPhase) {
-            RepPhase.UP -> "Go down (${elbowAngle.toInt()}°)"
-            RepPhase.HOLD_DOWN -> "Hold down... (${elbowAngle.toInt()}°)"
-            RepPhase.DOWN -> "Push up! (${elbowAngle.toInt()}°)"
-            else -> "Get in position (${elbowAngle.toInt()}°)"
+        val status = when (phase) {
+            Phase.IDLE -> "Get into start position (${angle.toInt()}°)"
+            Phase.READY -> "$readyPrompt (${angle.toInt()}°)"
+            Phase.TARGET -> "$targetPrompt (${angle.toInt()}°)"
         }
-        return ExerciseFeedback(reps, plankSeconds, status, "Good form", delta)
+        return emit(f, angle, normDrop, null, status, delta)
+    }
+
+    /** Commits [candidate] once it has persisted for DEBOUNCE_MS. Returns true on a transition. */
+    private fun debounce(candidate: Phase?, now: Long): Boolean {
+        if (candidate == null || candidate == phase) {
+            pendingPhase = null
+            return false
+        }
+        if (pendingPhase != candidate) {
+            pendingPhase = candidate
+            pendingSinceMs = now
+            return false
+        }
+        if (now - pendingSinceMs >= DEBOUNCE_MS) {
+            phase = candidate
+            pendingPhase = null
+            return true
+        }
+        return false
     }
 
     // ==================== PLANK ====================
-    private fun processPlank(lm: List<NormalizedLandmark>): ExerciseFeedback {
-        val side = bestSide(lm)
-        val shoulder = lm[if (side) 11 else 12]
-        val elbow = lm[if (side) 13 else 14]
-        val wrist = lm[if (side) 15 else 16]
-        val hip = lm[if (side) 23 else 24]
-        val ankle = lm[if (side) 27 else 28]
 
-        val required = listOf(shoulder, hip, ankle)
-        if (!passConfidenceGate(required)) {
-            lastPlankTickMs = null
-            return feedback("Move closer — shoulders, hips & ankles must be visible")
+    private fun processPlank(f: Frame): ExerciseFeedback {
+        val bodyLine = bodyLineAngle(f)
+        val reason: String? = when (f.view) {
+            ViewAngle.SIDE_OR_45 -> when {
+                !torsoNearHorizontal(f, 35.0) -> "Get horizontal — torso too steep"
+                bodyLine < 145.0 -> "Straighten your body (${bodyLine.toInt()}°)"
+                sideY(f, ELBOW) <= sideY(f, SHOULDER) && sideY(f, WRIST) <= sideY(f, SHOULDER) ->
+                    "Arms must support your body"
+                else -> null
+            }
+            ViewAngle.FRONT -> when {
+                hipDropInShoulderWidths(f) > FRONT_PRONE_MAX_HIP_DROP -> "Get into plank — torso upright"
+                lineTiltDeg(f.p2[SHOULDER.first], f.p2[SHOULDER.second]) > 15.0 -> "Level your shoulders"
+                lineTiltDeg(f.p2[HIP.first], f.p2[HIP.second]) > 15.0 -> "Level your hips"
+                else -> null
+            }
         }
-        if (isInEdgeZone(shoulder) || isInEdgeZone(hip) || isInEdgeZone(ankle)) {
-            lastPlankTickMs = null
-            return feedback("Step back — full body not visible")
+        val delta = plankTick(f.now, good = reason == null)
+        val status = when {
+            reason == null -> "Holding plank (${plankSeconds}s)"
+            isInPlankGrace(f.now) -> "Holding plank (${plankSeconds}s)"
+            else -> reason
         }
+        return emit(f, bodyLine, 0f, reason, status, delta)
+    }
 
-        // Torso within ±25° of horizontal
-        val midShoulderY = (lm[11].y() + lm[12].y()) / 2f
-        val midHipY = (lm[23].y() + lm[24].y()) / 2f
-        val midShoulderX = (lm[11].x() + lm[12].x()) / 2f
-        val midHipX = (lm[23].x() + lm[24].x()) / 2f
-        val torsoAngle = Math.toDegrees(
-            atan2((midHipY - midShoulderY).toDouble(), (midHipX - midShoulderX).toDouble())
+    /** Accumulates active plank time; brief bad frames (< 250 ms) still count. */
+    private fun plankTick(now: Long, good: Boolean): Long {
+        if (good) plankLastGoodMs = now
+        val last = plankLastFrameMs
+        plankLastFrameMs = now
+        if (last != null && (good || isInPlankGrace(now))) {
+            plankActiveMs += (now - last).coerceIn(0L, PLANK_MAX_FRAME_GAP_MS)
+        }
+        val newSeconds = (plankActiveMs / 1000L).toInt()
+        val delta = (newSeconds - plankSeconds).toLong().coerceAtLeast(0L)
+        plankSeconds = newSeconds
+        return delta
+    }
+
+    private fun isInPlankGrace(now: Long): Boolean {
+        val lastGood = plankLastGoodMs ?: return false
+        return now - lastGood <= PLANK_GRACE_MS
+    }
+
+    // ==================== GEOMETRY ====================
+
+    /** Joint angle at [vertex]; 3D world coordinates when available, else 2D. Averaged for BOTH. */
+    private fun jointAngle(f: Frame, a: Pair<Int, Int>, vertex: Pair<Int, Int>, c: Pair<Int, Int>): Double {
+        fun one(left: Boolean): Double {
+            val ia = if (left) a.first else a.second
+            val ib = if (left) vertex.first else vertex.second
+            val ic = if (left) c.first else c.second
+            val pts = f.p3
+            return if (pts != null) angle3(pts[ia], pts[ib], pts[ic]) else angle2(f.p2[ia], f.p2[ib], f.p2[ic])
+        }
+        return when (f.side) {
+            Side.LEFT -> one(true)
+            Side.RIGHT -> one(false)
+            Side.BOTH -> (one(true) + one(false)) / 2.0
+        }
+    }
+
+    /** Shoulder–hip–ankle (knee if the ankle isn't visible). */
+    private fun bodyLineAngle(f: Frame): Double {
+        val useLeft = f.side != Side.RIGHT
+        val ankle = if (useLeft) ANKLE.first else ANKLE.second
+        val end = if (f.vis[ankle] >= VIS_GATE) ANKLE else KNEE
+        return jointAngle(f, SHOULDER, HIP, end)
+    }
+
+    private fun sideY(f: Frame, joint: Pair<Int, Int>): Float = when (f.side) {
+        Side.LEFT -> f.p2[joint.first].y
+        Side.RIGHT -> f.p2[joint.second].y
+        Side.BOTH -> (f.p2[joint.first].y + f.p2[joint.second].y) / 2f
+    }
+
+    private fun torsoNearHorizontal(f: Frame, toleranceDeg: Double): Boolean {
+        val deg = Math.toDegrees(
+            atan2((f.midHip.y - f.midShoulder.y).toDouble(), (f.midHip.x - f.midShoulder.x).toDouble())
         )
-        val isHorizontalTorso = abs(torsoAngle) <= 25.0 || abs(torsoAngle - 180.0) <= 25.0 || abs(torsoAngle + 180.0) <= 25.0
-
-        if (!isHorizontalTorso) {
-            lastPlankTickMs = null
-            return feedback("Get horizontal — torso angle too steep")
-        }
-
-        // Body line shoulder-hip-ankle between 150° and 195°
-        val bodyAngle = ema("plankBody", angleDeg(shoulder, hip, ankle))
-        if (bodyAngle < 150.0 || bodyAngle > 195.0) {
-            lastPlankTickMs = null
-            return feedback("Straighten your body (${bodyAngle.toInt()}°)")
-        }
-
-        // Elbows or wrists below shoulders
-        val elbowBelowShoulder = elbow.y() > shoulder.y()
-        val wristBelowShoulder = wrist.y() > shoulder.y()
-        if (!elbowBelowShoulder && !wristBelowShoulder) {
-            lastPlankTickMs = null
-            return feedback("Arms must support your body")
-        }
-
-        // All posture checks passed — accumulate time
-        val nowMs = SystemClock.elapsedRealtime()
-        val last = lastPlankTickMs
-        if (last == null) {
-            lastPlankTickMs = nowMs
-            return ExerciseFeedback(reps, plankSeconds, "Good form — hold steady!", "Good form", 0L)
-        }
-        val elapsedSec = (nowMs - last) / 1000L
-        if (elapsedSec >= 1L) {
-            lastPlankTickMs = last + elapsedSec * 1000L
-            plankSeconds += elapsedSec.toInt()
-            return ExerciseFeedback(reps, plankSeconds, "Holding plank (${plankSeconds}s)", "Good form", elapsedSec)
-        }
-        return ExerciseFeedback(reps, plankSeconds, "Holding plank (${plankSeconds}s)", "Good form", 0L)
+        return abs(deg) <= toleranceDeg || abs(abs(deg) - 180.0) <= toleranceDeg
     }
 
-    // ==================== SQUAT ====================
-    private fun processSquat(lm: List<NormalizedLandmark>): ExerciseFeedback {
-        val side = bestSide(lm)
-        val shoulder = lm[if (side) 11 else 12]
-        val hip = lm[if (side) 23 else 24]
-        val knee = lm[if (side) 25 else 26]
-        val ankle = lm[if (side) 27 else 28]
+    private fun hipDropInShoulderWidths(f: Frame): Float =
+        if (f.shoulderWidth < 1e-3f) Float.MAX_VALUE else (f.midHip.y - f.midShoulder.y) / f.shoulderWidth
 
-        val required = listOf(shoulder, hip, knee, ankle)
-        if (!passConfidenceGate(required)) {
-            return feedback("Move closer — full body must be visible")
-        }
-        if (isInEdgeZone(shoulder) || isInEdgeZone(hip) || isInEdgeZone(knee) || isInEdgeZone(ankle)) {
-            return feedback("Step back — full body not visible")
-        }
+    private fun lineTiltDeg(a: Pt, b: Pt): Double {
+        val deg = abs(Math.toDegrees(atan2((b.y - a.y).toDouble(), (b.x - a.x).toDouble())))
+        return minOf(deg, 180.0 - deg)
+    }
 
-        // Posture guard: upright torso (shoulder.y < hip.y, within ±45° of vertical)
-        if (shoulder.y() >= hip.y()) {
-            repPhase = RepPhase.IDLE
-            return feedback("Stand upright for squats")
-        }
-        // Vertical ordering: ankle.y > knee.y > hip.y (y increases downward)
-        if (!(ankle.y() > knee.y() && knee.y() > hip.y())) {
-            repPhase = RepPhase.IDLE
-            return feedback("Stand upright — feet on ground")
-        }
+    private fun angle2(a: Pt, b: Pt, c: Pt): Double {
+        val r = atan2((c.y - b.y).toDouble(), (c.x - b.x).toDouble()) -
+            atan2((a.y - b.y).toDouble(), (a.x - b.x).toDouble())
+        var deg = abs(Math.toDegrees(r))
+        if (deg > 180.0) deg = 360.0 - deg
+        return deg
+    }
 
-        val midShoulderY = (lm[11].y() + lm[12].y()) / 2f
-        val midHipY = (lm[23].y() + lm[24].y()) / 2f
-        val midShoulderX = (lm[11].x() + lm[12].x()) / 2f
-        val midHipX = (lm[23].x() + lm[24].x()) / 2f
-        val torsoAngle = Math.toDegrees(
-            atan2((midHipY - midShoulderY).toDouble(), (midHipX - midShoulderX).toDouble())
+    private fun angle3(a: Pt, b: Pt, c: Pt): Double {
+        val ux = (a.x - b.x).toDouble(); val uy = (a.y - b.y).toDouble(); val uz = (a.z - b.z).toDouble()
+        val vx = (c.x - b.x).toDouble(); val vy = (c.y - b.y).toDouble(); val vz = (c.z - b.z).toDouble()
+        val nu = sqrt(ux * ux + uy * uy + uz * uz)
+        val nv = sqrt(vx * vx + vy * vy + vz * vz)
+        if (nu < 1e-6 || nv < 1e-6) return 0.0
+        val cos = ((ux * vx + uy * vy + uz * vz) / (nu * nv)).coerceIn(-1.0, 1.0)
+        return Math.toDegrees(acos(cos))
+    }
+
+    private fun mid(a: Pt, b: Pt) = Pt((a.x + b.x) / 2f, (a.y + b.y) / 2f, (a.z + b.z) / 2f)
+
+    private fun dist2(a: Pt, b: Pt): Float {
+        val dx = a.x - b.x
+        val dy = a.y - b.y
+        return sqrt(dx * dx + dy * dy)
+    }
+
+    private inline fun smooth(prev: Array<Pt>?, n: Int, raw: (Int) -> Pt): Array<Pt> {
+        if (prev == null || prev.size != n) return Array(n) { raw(it) }
+        for (i in 0 until n) {
+            val r = raw(i)
+            val p = prev[i]
+            p.x += EMA_ALPHA * (r.x - p.x)
+            p.y += EMA_ALPHA * (r.y - p.y)
+            p.z += EMA_ALPHA * (r.z - p.z)
+        }
+        return prev
+    }
+
+    private fun chainFor(type: ExerciseType): List<Pair<Int, Int>> = when (type) {
+        ExerciseType.PUSHUP -> listOf(SHOULDER, ELBOW, WRIST, HIP)
+        ExerciseType.SQUAT -> listOf(SHOULDER, HIP, KNEE, ANKLE)
+        ExerciseType.PULLUP -> listOf(SHOULDER, ELBOW, WRIST, HIP)
+        ExerciseType.PLANK -> listOf(SHOULDER, ELBOW, HIP, KNEE)
+    }
+
+    private fun chainLabel(type: ExerciseType): String = when (type) {
+        ExerciseType.PUSHUP, ExerciseType.PULLUP -> "shoulders, elbows, wrists & hips"
+        ExerciseType.SQUAT -> "shoulders, hips, knees & ankles"
+        ExerciseType.PLANK -> "shoulders, elbows, hips & knees"
+    }
+
+    // ==================== OUTPUT ====================
+
+    private fun emit(
+        f: Frame,
+        angle: Double,
+        normDrop: Float,
+        reject: String?,
+        status: String,
+        delta: Long
+    ): ExerciseFeedback {
+        debugStatus = formatDebug(f.view, angle, normDrop, f.conf, reject)
+        return ExerciseFeedback(
+            reps = reps,
+            plankSeconds = plankSeconds,
+            statusText = status,
+            formFeedback = reject ?: "Good form",
+            earnedSecondsDelta = delta,
+            debugStatus = debugStatus
         )
-        // Torso should be close to vertical (90° ± 45° in screen coords where down = positive Y)
-        val isUpright = abs(torsoAngle - 90.0) <= 45.0 || abs(torsoAngle + 90.0) <= 45.0
-        if (!isUpright) {
-            repPhase = RepPhase.IDLE
-            return feedback("Keep torso upright")
-        }
-
-        // Knee angle with EMA
-        val kneeAngle = ema("knee", angleDeg(hip, knee, ankle))
-        val nowMs = SystemClock.elapsedRealtime()
-        var delta = 0L
-
-        when (repPhase) {
-            RepPhase.IDLE, RepPhase.UP -> {
-                if (kneeAngle >= 160.0) {
-                    repPhase = RepPhase.UP
-                }
-                if (kneeAngle <= 100.0 && repPhase == RepPhase.UP) {
-                    // Check hip Y close to knee Y (deep squat)
-                    val hipCloseToKnee = abs(hip.y() - knee.y()) < 0.15f
-                    if (hipCloseToKnee) {
-                        repPhase = RepPhase.HOLD_DOWN
-                        holdStartMs = nowMs
-                    }
-                }
-            }
-            RepPhase.HOLD_DOWN -> {
-                if (kneeAngle > 100.0) {
-                    repPhase = RepPhase.UP
-                } else if (nowMs - holdStartMs >= HOLD_MS) {
-                    repPhase = RepPhase.DOWN
-                }
-            }
-            RepPhase.DOWN -> {
-                if (kneeAngle >= 160.0) {
-                    reps++
-                    delta = 60L
-                    repPhase = RepPhase.UP
-                }
-            }
-            else -> repPhase = RepPhase.IDLE
-        }
-
-        val status = when (repPhase) {
-            RepPhase.UP -> "Go down (${kneeAngle.toInt()}°)"
-            RepPhase.HOLD_DOWN -> "Hold deep... (${kneeAngle.toInt()}°)"
-            RepPhase.DOWN -> "Stand up! (${kneeAngle.toInt()}°)"
-            else -> "Stand tall to begin (${kneeAngle.toInt()}°)"
-        }
-        return ExerciseFeedback(reps, plankSeconds, status, "Good form", delta)
     }
 
-    // ==================== PULL-UP ====================
-    private fun processPullup(lm: List<NormalizedLandmark>): ExerciseFeedback {
-        val side = bestSide(lm)
-        val shoulder = lm[if (side) 11 else 12]
-        val elbow = lm[if (side) 13 else 14]
-        val wrist = lm[if (side) 15 else 16]
-        val hip = lm[if (side) 23 else 24]
-        val nose = lm[0]
+    /** Frame rejected before geometry: no transitions, plank grace still applies. */
+    private fun reject(
+        now: Long,
+        view: ViewAngle?,
+        angle: Double,
+        normDrop: Float,
+        conf: Float,
+        reason: String,
+        userText: String
+    ): ExerciseFeedback {
+        pendingPhase = null
+        val delta = if (exerciseType == ExerciseType.PLANK) plankTick(now, good = false) else 0L
+        debugStatus = formatDebug(view, angle, normDrop, conf, reason)
+        return ExerciseFeedback(reps, plankSeconds, userText, userText, delta, debugStatus)
+    }
 
-        val required = listOf(shoulder, elbow, wrist, hip, nose)
-        if (!passConfidenceGate(required)) {
-            return feedback("Move closer — upper body must be visible")
-        }
-        if (isInEdgeZone(shoulder) || isInEdgeZone(wrist)) {
-            return feedback("Step back — shoulders and wrists must be visible")
-        }
-
-        // Posture guard: vertical torso (shoulder.y < hip.y, within ±30°)
-        if (shoulder.y() >= hip.y()) {
-            repPhase = RepPhase.IDLE
-            return feedback("Hang vertically for pull-ups")
-        }
-        // Wrists above shoulders (wrist.y < shoulder.y)
-        if (wrist.y() >= shoulder.y()) {
-            repPhase = RepPhase.IDLE
-            return feedback("Grab the bar — wrists must be above shoulders")
-        }
-
-        val midShoulderY = (lm[11].y() + lm[12].y()) / 2f
-        val midHipY = (lm[23].y() + lm[24].y()) / 2f
-        val midShoulderX = (lm[11].x() + lm[12].x()) / 2f
-        val midHipX = (lm[23].x() + lm[24].x()) / 2f
-        val torsoAngle = Math.toDegrees(
-            atan2((midHipY - midShoulderY).toDouble(), (midHipX - midShoulderX).toDouble())
+    private fun formatDebug(view: ViewAngle?, angle: Double, normDrop: Float, conf: Float, reason: String?): String {
+        val v = view?.name ?: "—"
+        return "%s | %s | Ang:%d° | Drop:%.2f | Conf:%.2f | %s".format(
+            v, phase.name, angle.toInt(), normDrop, conf, reason ?: "OK"
         )
-        val isVertical = abs(torsoAngle - 90.0) <= 30.0 || abs(torsoAngle + 90.0) <= 30.0
-        if (!isVertical) {
-            repPhase = RepPhase.IDLE
-            return feedback("Keep body vertical")
-        }
-
-        val elbowAngle = ema("pullElbow", angleDeg(shoulder, elbow, wrist))
-        val noseAboveWrist = nose.y() <= wrist.y()
-        val nowMs = SystemClock.elapsedRealtime()
-        var delta = 0L
-
-        // Pull-up: DOWN (dead hang, elbow>=150) -> UP (elbow<=80, nose above wrists, held 250ms) -> DOWN = +1
-        when (repPhase) {
-            RepPhase.IDLE, RepPhase.DOWN -> {
-                if (elbowAngle >= 150.0) {
-                    repPhase = RepPhase.DOWN
-                    // Also check nose below wrists for dead hang
-                }
-                if (elbowAngle <= 80.0 && noseAboveWrist && repPhase == RepPhase.DOWN) {
-                    repPhase = RepPhase.HOLD_UP
-                    holdStartMs = nowMs
-                }
-            }
-            RepPhase.HOLD_UP -> {
-                if (elbowAngle > 80.0 || !noseAboveWrist) {
-                    repPhase = RepPhase.DOWN
-                } else if (nowMs - holdStartMs >= HOLD_MS) {
-                    repPhase = RepPhase.UP
-                }
-            }
-            RepPhase.UP -> {
-                if (elbowAngle >= 150.0) {
-                    reps++
-                    delta = 60L
-                    repPhase = RepPhase.DOWN
-                }
-            }
-            else -> repPhase = RepPhase.IDLE
-        }
-
-        val status = when (repPhase) {
-            RepPhase.DOWN -> "Pull chin above bar! (${elbowAngle.toInt()}°)"
-            RepPhase.HOLD_UP -> "Hold at top... (${elbowAngle.toInt()}°)"
-            RepPhase.UP -> "Lower all the way down (${elbowAngle.toInt()}°)"
-            else -> "Dead hang to begin (${elbowAngle.toInt()}°)"
-        }
-        return ExerciseFeedback(reps, plankSeconds, status, "Good form", delta)
-    }
-
-    // ==================== UTILITIES ====================
-
-    /** Returns true for left side, false for right side — picks higher total visibility */
-    private fun bestSide(lm: List<NormalizedLandmark>): Boolean {
-        val leftVis = lm[11].visibility().orElse(0f) + lm[13].visibility().orElse(0f) +
-            lm[15].visibility().orElse(0f) + lm[23].visibility().orElse(0f) +
-            lm[25].visibility().orElse(0f) + lm[27].visibility().orElse(0f)
-        val rightVis = lm[12].visibility().orElse(0f) + lm[14].visibility().orElse(0f) +
-            lm[16].visibility().orElse(0f) + lm[24].visibility().orElse(0f) +
-            lm[26].visibility().orElse(0f) + lm[28].visibility().orElse(0f)
-        return leftVis >= rightVis
-    }
-
-    /** Confidence gate: all landmarks must have inFrameLikelihood >= CONFIDENCE_GATE */
-    private fun passConfidenceGate(landmarks: List<NormalizedLandmark>): Boolean {
-        return landmarks.all { it.visibility().orElse(0f) >= CONFIDENCE_GATE }
-    }
-
-    /** Edge hallucination guard: reject if normalized X or Y is in the outer 5% */
-    private fun isInEdgeZone(lm: NormalizedLandmark): Boolean {
-        val x = lm.x()
-        val y = lm.y()
-        return x < EDGE_MARGIN || x > (1f - EDGE_MARGIN) ||
-            y < EDGE_MARGIN || y > (1f - EDGE_MARGIN)
-    }
-
-    /** EMA smoothing for angles — reduces jitter and ghost reps */
-    private fun ema(key: String, rawValue: Double): Double {
-        val prev = smoothedAngles[key]
-        val smoothed = if (prev == null) {
-            rawValue
-        } else {
-            EMA_ALPHA * rawValue + (1.0 - EMA_ALPHA) * prev
-        }
-        smoothedAngles[key] = smoothed
-        return smoothed
-    }
-
-    /** Three-point angle in degrees (angle at vertex b) */
-    private fun angleDeg(
-        a: NormalizedLandmark,
-        b: NormalizedLandmark,
-        c: NormalizedLandmark
-    ): Double {
-        val radians = atan2((c.y() - b.y()).toDouble(), (c.x() - b.x()).toDouble()) -
-            atan2((a.y() - b.y()).toDouble(), (a.x() - b.x()).toDouble())
-        var angle = abs(Math.toDegrees(radians))
-        if (angle > 180.0) angle = 360.0 - angle
-        return angle
-    }
-
-    /** Quick helper to build feedback with current reps/plank state */
-    private fun feedback(form: String): ExerciseFeedback {
-        return ExerciseFeedback(reps, plankSeconds, form, form, 0L)
     }
 }
