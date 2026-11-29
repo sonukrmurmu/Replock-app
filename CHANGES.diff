@@ -1,0 +1,708 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+--- a/app/build.gradle.kts	2026-11-29 18:29:00.641400205 +0530
++++ b/app/build.gradle.kts	2026-11-29 18:28:39.881562283 +0530
+@@ -1,3 +1,5 @@
++import java.util.Properties
++
+ plugins {
+     alias(libs.plugins.android.application)
+     alias(libs.plugins.kotlin.android)
+@@ -12,12 +14,33 @@
+         applicationId = "com.sonukrmurmu.app"
+         minSdk = 26
+         targetSdk = 35
+-        versionCode = 1
+-        versionName = "1.0.0"
++        versionCode = 2
++        versionName = "1.1.0"
++    }
++
++    // Release signing. Create RepLock/keystore.properties (never share it) with:
++    //   storeFile=/home/<you>/DaVinci Resolve Media/replock-release.jks
++    //   storePassword=...
++    //   keyAlias=...
++    //   keyPassword=...
++    // Always sign updates with this SAME key: with uninstall protection on,
++    // an APK signed with a different key can't be installed over the old one.
++    val keystorePropsFile = rootProject.file("keystore.properties")
++    if (keystorePropsFile.exists()) {
++        val keystoreProps = Properties().apply { keystorePropsFile.inputStream().use { load(it) } }
++        signingConfigs {
++            create("release") {
++                storeFile = file(keystoreProps.getProperty("storeFile"))
++                storePassword = keystoreProps.getProperty("storePassword")
++                keyAlias = keystoreProps.getProperty("keyAlias")
++                keyPassword = keystoreProps.getProperty("keyPassword")
++            }
++        }
+     }
+ 
+     buildTypes {
+         release {
++            signingConfigs.findByName("release")?.let { signingConfig = it }
+             isMinifyEnabled = false
+             proguardFiles(
+                 getDefaultProguardFile("proguard-android-optimize.txt"),
+@@ -35,6 +58,13 @@
+         jvmTarget = "17"
+     }
+ 
++    packaging {
++        jniLibs {
++            // Keep .so files uncompressed + 16 KB page-aligned (Android 15/16 requirement)
++            useLegacyPackaging = false
++        }
++    }
++
+     buildFeatures {
+         compose = true
+     }
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+--- a/app/src/main/AndroidManifest.xml	2026-11-29 18:29:00.641716811 +0530
++++ b/app/src/main/AndroidManifest.xml	2026-11-29 18:28:39.885417929 +0530
+@@ -8,11 +8,15 @@
+         tools:ignore="QueryAllPackagesPermission" />
+ 
+     <uses-permission android:name="android.permission.CAMERA" />
++    <!-- Lets the dashboard ask ColorOS/realme not to kill the blocker in the background -->
++    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+ 
+     <application
+         android:name=".RepLockApplication"
+-        android:allowBackup="true"
++        android:allowBackup="false"
++        android:fullBackupContent="false"
++        android:dataExtractionRules="@xml/data_extraction_rules"
+         android:icon="@mipmap/ic_launcher"
+         android:label="@string/app_name"
+         android:roundIcon="@mipmap/ic_launcher_round"
+@@ -42,5 +46,19 @@
+                 android:resource="@xml/accessibility_service_config" />
+         </service>
+ 
++        <!-- Uninstall protection: an active device admin can't be uninstalled -->
++        <receiver
++            android:name=".service.RepLockDeviceAdminReceiver"
++            android:exported="true"
++            android:label="@string/app_name"
++            android:description="@string/device_admin_description"
++            android:permission="android.permission.BIND_DEVICE_ADMIN">
++            <meta-data
++                android:name="android.app.device_admin"
++                android:resource="@xml/device_admin" />
++            <intent-filter>
++                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
++            </intent-filter>
++        </receiver>
+     </application>
+ </manifest>
+diff --git a/app/src/main/java/com/replock/app/data/ClockGuard.kt b/app/src/main/java/com/replock/app/data/ClockGuard.kt
+--- a/app/src/main/java/com/replock/app/data/ClockGuard.kt	1970-01-01 05:30:00.000000000 +0530
++++ b/app/src/main/java/com/replock/app/data/ClockGuard.kt	2026-11-29 18:28:39.921644294 +0530
+@@ -0,0 +1,25 @@
++package com.replock.app.data
++
++import android.content.Context
++import android.provider.Settings
++
++/**
++ * Guards against the "change the phone clock" bypass.
++ *
++ * The unblock window (2:00–2:30 PM) and the daily emergency pass both depend on
++ * the wall clock. If the user can set the time or time zone by hand, they can
++ * jump straight into the window or get a new emergency pass every few seconds.
++ *
++ * Time-based privileges are therefore only granted while BOTH "Set time
++ * automatically" and "Set time zone automatically" are switched on, so the
++ * clock comes from the network and can't be moved manually.
++ */
++object ClockGuard {
++
++    fun isClockTrusted(context: Context): Boolean {
++        val resolver = context.contentResolver
++        val autoTime = Settings.Global.getInt(resolver, Settings.Global.AUTO_TIME, 0) == 1
++        val autoZone = Settings.Global.getInt(resolver, Settings.Global.AUTO_TIME_ZONE, 0) == 1
++        return autoTime && autoZone
++    }
++}
+diff --git a/app/src/main/java/com/replock/app/data/TimeBankRepository.kt b/app/src/main/java/com/replock/app/data/TimeBankRepository.kt
+--- a/app/src/main/java/com/replock/app/data/TimeBankRepository.kt	2026-11-29 18:29:00.642718645 +0530
++++ b/app/src/main/java/com/replock/app/data/TimeBankRepository.kt	2026-11-29 18:28:39.894212317 +0530
+@@ -33,8 +33,12 @@
+         /**
+          * Apps can be added to the blocklist anytime, but can ONLY be removed
+          * during the daily 2:00 PM – 2:30 PM local time window.
++         *
++         * The window never opens while the clock can be changed by hand
++         * (see [ClockGuard]) — otherwise setting the time to 2:00 PM is a bypass.
+          */
+-        fun isUnblockWindowOpen(): Boolean {
++        fun isUnblockWindowOpen(context: Context): Boolean {
++            if (!ClockGuard.isClockTrusted(context)) return false
+             val now = LocalTime.now()
+             val start = LocalTime.of(14, 0)
+             val end = LocalTime.of(14, 30)
+@@ -57,7 +61,7 @@
+ 
+     val isEmergencyAvailableToday: Flow<Boolean> = context.dataStore.data.map { prefs ->
+         val lastDate = prefs[Keys.LAST_EMERGENCY_DATE]
+-        lastDate != LocalDate.now().toString()
++        lastDate != LocalDate.now().toString() && ClockGuard.isClockTrusted(context)
+     }
+ 
+     /** Total earned seconds available in the Time Bank. Never goes below 0. */
+@@ -142,7 +146,7 @@
+      * @param isBlocked True to add to blocklist, false to remove.
+      */
+     suspend fun toggleBlockedApp(packageName: String, isBlocked: Boolean) {
+-        if (!isBlocked && !isUnblockWindowOpen()) {
++        if (!isBlocked && !isUnblockWindowOpen(context)) {
+             return // Unblocking is locked outside 2:00 PM – 2:30 PM
+         }
+         context.dataStore.edit { prefs ->
+@@ -160,6 +164,8 @@
+      * Returns true if granted, false if already used today.
+      */
+     suspend fun useEmergencyPass(): Boolean {
++        // Changing the date by hand would otherwise give unlimited passes.
++        if (!ClockGuard.isClockTrusted(context)) return false
+         val today = LocalDate.now().toString()
+         var granted = false
+         context.dataStore.edit { prefs ->
+diff --git a/app/src/main/java/com/replock/app/service/AppBlockerService.kt b/app/src/main/java/com/replock/app/service/AppBlockerService.kt
+--- a/app/src/main/java/com/replock/app/service/AppBlockerService.kt	2026-11-29 18:29:00.643151259 +0530
++++ b/app/src/main/java/com/replock/app/service/AppBlockerService.kt	2026-11-29 18:28:39.899718865 +0530
+@@ -71,11 +71,31 @@
+         "com.sec.android.app.sbrowser",
+         "com.duckduckgo.mobile.android",
+         "com.kiwibrowser.browser",
+-        "com.vivaldi.browser"
++        "com.vivaldi.browser",
++        // realme / ColorOS / OPPO built-in browsers
++        "com.heytap.browser",
++        "com.coloros.browser",
++        "com.android.browser",
++        // other common browsers
++        "org.mozilla.focus",
++        "org.mozilla.fennec_fdroid",
++        "org.mozilla.firefox_nightly",
++        "com.opera.gx",
++        "com.opera.browser.beta",
++        "com.UCMobile.intl",
++        "com.uc.browser.en",
++        "com.mi.globalbrowser",
++        "com.microsoft.bing",
++        "com.google.android.googlequicksearchbox",
++        "com.yandex.browser",
++        "mark.via.gp",
++        "com.ecosia.android"
+     )
+ 
+     private val blockedWebDomains = listOf(
+         "instagram.com",
++        "threads.net",
++        "threads.com",
+         "x.com",
+         "twitter.com"
+     )
+@@ -95,9 +115,15 @@
+         "clear data",
+         "storage usage",
+         "app info",
+-        "deactivate this device admin"
++        "disable",
++        "deactivate",
++        "device admin",
++        "device administrator"
+     )
+ 
++    /** Home launcher — its long-press menu offers "Uninstall" / "App info". */
++    private var launcherPackage: String? = null
++
+     private val screenOffReceiver = object : BroadcastReceiver() {
+         override fun onReceive(context: Context?, intent: Intent?) {
+             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+@@ -110,6 +136,7 @@
+         super.onServiceConnected()
+         repository = (application as RepLockApplication).timeBankRepository
+         safetyAllowlist = buildSafetyAllowlist()
++        launcherPackage = resolveLauncherPackage()
+ 
+         serviceScope.launch {
+             repository.blockedPackages.collect { packages ->
+@@ -164,15 +191,29 @@
+     // ---- Anti-Tamper Helper Methods ----
+ 
+     private fun isSettingsOrSystemPackage(pkg: String): Boolean {
++        if (pkg == launcherPackage) return true
+         val lower = pkg.lowercase()
+         return lower.contains("settings") ||
+             lower.contains("appdetail") ||
+             lower.contains("safecenter") ||
+             lower.contains("packageinstaller") ||
+-            lower.contains("securitypermission")
++            lower.contains("permissioncontroller") ||
++            lower.contains("securitypermission") ||
++            lower.contains("securitycenter") ||
++            lower.contains("phonemanager") ||
++            // realme / OPPO / OnePlus system apps (Phone Manager, battery, app management)
++            lower.startsWith("com.oplus.") ||
++            lower.startsWith("com.coloros.") ||
++            lower.startsWith("com.oppo.") ||
++            lower.startsWith("com.realme.") ||
++            lower.startsWith("com.heytap.") ||
++            // App stores can uninstall apps too
++            lower == "com.android.vending"
+     }
+ 
+     private fun isBankingApp(pkg: String): Boolean {
++        // A substring match (e.g. "upi") must never exempt an app the user chose to block
++        if (pkg in blockedPackages) return false
+         val lower = pkg.lowercase()
+         return lower.startsWith("com.sbi.") ||
+             lower == "cris.org.in.prs.ima" ||
+@@ -194,6 +235,9 @@
+         // Must contain "replock" to be a RepLock-specific screen
+         if (!allText.contains("replock")) return false
+ 
++        // Let the user ACTIVATE uninstall protection (only DEactivation is blocked)
++        if (allText.contains("activate") && !allText.contains("deactivate")) return false
++
+         // 2. Block ONLY RepLock's own toggle / App Info / Clear Data screens
+         val isRepLockToggleScreen = accessibilityToggleKeywords.any { allText.contains(it) }
+         val isRepLockAppInfoScreen = appInfoTamperKeywords.any { allText.contains(it) }
+@@ -374,6 +418,22 @@
+             lower.contains("gboard")
+     }
+ 
++    private fun resolveLauncherPackage(): String? {
++        val homeIntent = Intent(Intent.ACTION_MAIN).apply {
++            addCategory(Intent.CATEGORY_HOME)
++        }
++        val homeResolve = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++            packageManager.resolveActivity(
++                homeIntent,
++                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
++            )
++        } else {
++            @Suppress("DEPRECATION")
++            packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
++        }
++        return homeResolve?.activityInfo?.packageName
++    }
++
+     private fun buildSafetyAllowlist(): Set<String> {
+         val allowlist = mutableSetOf(
+             applicationContext.packageName,
+diff --git a/app/src/main/java/com/replock/app/service/RepLockDeviceAdminReceiver.kt b/app/src/main/java/com/replock/app/service/RepLockDeviceAdminReceiver.kt
+--- a/app/src/main/java/com/replock/app/service/RepLockDeviceAdminReceiver.kt	1970-01-01 05:30:00.000000000 +0530
++++ b/app/src/main/java/com/replock/app/service/RepLockDeviceAdminReceiver.kt	2026-11-29 18:28:39.929157975 +0530
+@@ -0,0 +1,46 @@
++package com.replock.app.service
++
++import android.app.admin.DeviceAdminReceiver
++import android.app.admin.DevicePolicyManager
++import android.content.ComponentName
++import android.content.Context
++import android.content.Intent
++
++/**
++ * Uninstall protection.
++ *
++ * While RepLock is an active device admin, Android refuses to uninstall it
++ * (launcher long-press, Settings, Play Store and `adb uninstall` all fail).
++ * The admin must be deactivated first, and the deactivation screen is guarded
++ * by [AppBlockerService] outside the daily 2:00–2:30 PM unlock window.
++ *
++ * No policies are requested — this admin can't lock, wipe or reset anything.
++ *
++ * Emergency way out: reboot into Safe Mode (third-party accessibility services
++ * don't run there), then Settings → Device admin apps → turn off RepLock.
++ */
++class RepLockDeviceAdminReceiver : DeviceAdminReceiver() {
++
++    companion object {
++        fun component(context: Context): ComponentName =
++            ComponentName(context, RepLockDeviceAdminReceiver::class.java)
++
++        fun isActive(context: Context): Boolean {
++            val dpm = context.getSystemService(DevicePolicyManager::class.java)
++            return dpm?.isAdminActive(component(context)) == true
++        }
++
++        fun buildActivationIntent(context: Context): Intent =
++            Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
++                putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, component(context))
++                putExtra(
++                    DevicePolicyManager.EXTRA_ADD_EXPLANATION,
++                    "Stops RepLock from being uninstalled on impulse. " +
++                        "You can turn this off during the daily 2:00–2:30 PM unlock window."
++                )
++            }
++    }
++
++    override fun onDisableRequested(context: Context, intent: Intent): CharSequence =
++        "Turning this off removes RepLock's uninstall protection."
++}
+diff --git a/app/src/main/java/com/replock/app/ui/dashboard/DashboardScreen.kt b/app/src/main/java/com/replock/app/ui/dashboard/DashboardScreen.kt
+--- a/app/src/main/java/com/replock/app/ui/dashboard/DashboardScreen.kt	2026-11-29 18:29:00.643526292 +0530
++++ b/app/src/main/java/com/replock/app/ui/dashboard/DashboardScreen.kt	2026-11-29 18:28:39.908604986 +0530
+@@ -1,7 +1,10 @@
+ package com.replock.app.ui.dashboard
+ 
++import android.annotation.SuppressLint
+ import android.content.Intent
++import android.net.Uri
+ import android.provider.Settings
++import android.widget.Toast
+ import androidx.compose.foundation.clickable
+ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.Column
+@@ -52,6 +55,7 @@
+ import androidx.lifecycle.LifecycleEventObserver
+ import androidx.lifecycle.compose.LocalLifecycleOwner
+ import androidx.lifecycle.compose.collectAsStateWithLifecycle
++import com.replock.app.service.RepLockDeviceAdminReceiver
+ import com.replock.app.ui.theme.BlockedRed
+ import com.replock.app.ui.theme.TimeBankGreen
+ import com.replock.app.ui.theme.TimeBankGreenDark
+@@ -71,6 +75,7 @@
+ ) {
+     val state by viewModel.uiState.collectAsStateWithLifecycle()
+     val isEmergencyAvailable by viewModel.isEmergencyAvailableToday.collectAsStateWithLifecycle()
++    val protection by viewModel.protection.collectAsStateWithLifecycle()
+     var showEmergencyDialog by remember { mutableStateOf(false) }
+     val context = LocalContext.current
+ 
+@@ -149,6 +154,35 @@
+ 
+             Spacer(modifier = Modifier.height(16.dp))
+ 
++            // ── Anti-bypass Protection ──────────────────────────────────
++            ProtectionCard(
++                protection = protection,
++                onEnableUninstallProtection = {
++                    context.startActivity(
++                        RepLockDeviceAdminReceiver.buildActivationIntent(context)
++                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++                    )
++                },
++                onAllowBackground = { context.openBatterySettings() },
++                onFixClock = {
++                    context.startActivity(
++                        Intent(Settings.ACTION_DATE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++                    )
++                },
++                onUnlockSettings = {
++                    viewModel.unlockSettingsTemporarily { granted ->
++                        Toast.makeText(
++                            context,
++                            if (granted) "RepLock settings unlocked for 2 minutes"
++                            else "Only available 2:00–2:30 PM",
++                            Toast.LENGTH_SHORT
++                        ).show()
++                    }
++                }
++            )
++
++            Spacer(modifier = Modifier.height(16.dp))
++
+             // ── Time Bank Balance ───────────────────────────────────────
+             TimeBankCard(state = state)
+ 
+@@ -176,6 +210,8 @@
+                 Text(
+                     text = if (isEmergencyAvailable) {
+                         "Emergency Pass: +5 Min (1/day)"
++                    } else if (!protection.clockTrusted) {
++                        "Emergency Pass needs automatic date & time"
+                     } else {
+                         "Emergency Pass Used Today (Resets Midnight)"
+                     }
+@@ -186,6 +222,112 @@
+         }
+     }
+ }
++
++// ── Protection Card ─────────────────────────────────────────────────────
++
++/** Asks ColorOS/realme not to kill RepLock; falls back to the battery list if blocked. */
++@SuppressLint("BatteryLife")
++private fun android.content.Context.openBatterySettings() {
++    try {
++        startActivity(
++            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
++                .setData(Uri.parse("package:$packageName"))
++                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++        )
++    } catch (_: Exception) {
++        startActivity(
++            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
++                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++        )
++    }
++}
++
++@Composable
++private fun ProtectionCard(
++    protection: ProtectionState,
++    onEnableUninstallProtection: () -> Unit,
++    onAllowBackground: () -> Unit,
++    onFixClock: () -> Unit,
++    onUnlockSettings: () -> Unit
++) {
++    Card(
++        modifier = Modifier.fillMaxWidth(),
++        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
++    ) {
++        Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
++            Text(
++                text = "Protection",
++                style = MaterialTheme.typography.titleMedium,
++                fontWeight = FontWeight.SemiBold
++            )
++            Spacer(modifier = Modifier.height(8.dp))
++
++            ProtectionRow(
++                ok = protection.uninstallProtected,
++                okText = "Uninstall protection on",
++                fixText = "Uninstall protection off",
++                actionLabel = "Turn on",
++                onAction = onEnableUninstallProtection
++            )
++            ProtectionRow(
++                ok = protection.batteryUnrestricted,
++                okText = "Allowed to run in background",
++                fixText = "Phone may kill the blocker",
++                actionLabel = "Allow",
++                onAction = onAllowBackground
++            )
++            ProtectionRow(
++                ok = protection.clockTrusted,
++                okText = "Automatic date & time on",
++                fixText = "Turn on automatic date, time & time zone",
++                actionLabel = "Fix",
++                onAction = onFixClock
++            )
++
++            Spacer(modifier = Modifier.height(8.dp))
++            OutlinedButton(
++                onClick = onUnlockSettings,
++                enabled = protection.canUnlockSettings,
++                modifier = Modifier.fillMaxWidth()
++            ) {
++                Text(
++                    if (protection.canUnlockSettings) "Unlock RepLock settings (2 min)"
++                    else "Settings unlock: 2:00–2:30 PM only"
++                )
++            }
++        }
++    }
++}
++
++@Composable
++private fun ProtectionRow(
++    ok: Boolean,
++    okText: String,
++    fixText: String,
++    actionLabel: String,
++    onAction: () -> Unit
++) {
++    Row(
++        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
++        verticalAlignment = Alignment.CenterVertically
++    ) {
++        Icon(
++            imageVector = if (ok) Icons.Default.Shield else Icons.Default.Warning,
++            contentDescription = null,
++            tint = if (ok) TimeBankGreen else BlockedRed,
++            modifier = Modifier.size(20.dp)
++        )
++        Spacer(modifier = Modifier.width(10.dp))
++        Text(
++            text = if (ok) okText else fixText,
++            style = MaterialTheme.typography.bodyMedium,
++            modifier = Modifier.weight(1f)
++        )
++        if (!ok) {
++            TextButton(onClick = onAction) { Text(actionLabel) }
++        }
++    }
++}
+ 
+ // ── Blocker Status Card ─────────────────────────────────────────────────
+ 
+diff --git a/app/src/main/java/com/replock/app/ui/dashboard/DashboardViewModel.kt b/app/src/main/java/com/replock/app/ui/dashboard/DashboardViewModel.kt
+--- a/app/src/main/java/com/replock/app/ui/dashboard/DashboardViewModel.kt	2026-11-29 18:29:10.145371229 +0530
++++ b/app/src/main/java/com/replock/app/ui/dashboard/DashboardViewModel.kt	2026-11-29 18:28:39.904160581 +0530
+@@ -1,15 +1,20 @@
+ package com.replock.app.ui.dashboard
+ 
+ import android.content.Context
++import android.os.PowerManager
+ import android.provider.Settings
+ import androidx.lifecycle.ViewModel
+ import androidx.lifecycle.viewModelScope
++import com.replock.app.data.ClockGuard
+ import com.replock.app.data.TimeBankRepository
+ import com.replock.app.service.AppBlockerService
++import com.replock.app.service.RepLockDeviceAdminReceiver
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.SharingStarted
+ import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.asStateFlow
+ import kotlinx.coroutines.flow.combine
++import kotlinx.coroutines.flow.first
+ import kotlinx.coroutines.flow.stateIn
+ import kotlinx.coroutines.launch
+ 
+@@ -43,6 +48,21 @@
+ }
+ 
+ /**
++ * Status of each anti-bypass protection, refreshed every time the dashboard resumes.
++ *
++ * @property uninstallProtected RepLock is an active device admin (can't be uninstalled).
++ * @property batteryUnrestricted ColorOS won't kill RepLock in the background.
++ * @property clockTrusted Automatic date/time and time zone are on (no clock-change bypass).
++ * @property canUnlockSettings The daily window is open, or nothing is blocked yet (first-time setup).
++ */
++data class ProtectionState(
++    val uninstallProtected: Boolean = false,
++    val batteryUnrestricted: Boolean = false,
++    val clockTrusted: Boolean = false,
++    val canUnlockSettings: Boolean = false
++)
++
++/**
+  * ViewModel for the Dashboard screen.
+  * Combines all Time Bank flows into a single [DashboardUiState].
+  */
+@@ -72,6 +92,9 @@
+         initialValue = DashboardUiState()
+     )
+ 
++    private val _protection = MutableStateFlow(ProtectionState())
++    val protection: StateFlow<ProtectionState> = _protection.asStateFlow()
++
+     val isEmergencyAvailableToday: StateFlow<Boolean> = repository.isEmergencyAvailableToday
+         .stateIn(
+             scope = viewModelScope,
+@@ -97,22 +120,35 @@
+         ) ?: ""
+         val serviceName = "${appContext.packageName}/${AppBlockerService::class.java.canonicalName}"
+         blockerEnabled.value = enabledServices.contains(serviceName, ignoreCase = true)
++        refreshProtection()
+     }
+ 
+-    // ── Debug / Test Controls (Phase 1 only) ───────────────────────────
+-
+-    /** Adds 60 seconds (1 minute) to the Time Bank for testing. */
+-    fun addOneMinute() {
++    private fun refreshProtection() {
+         viewModelScope.launch {
+-            repository.addEarnedSeconds(60)
++            val nothingBlockedYet = repository.blockedPackages.first().isEmpty()
++            val power = appContext.getSystemService(PowerManager::class.java)
++            _protection.value = ProtectionState(
++                uninstallProtected = RepLockDeviceAdminReceiver.isActive(appContext),
++                batteryUnrestricted = power?.isIgnoringBatteryOptimizations(appContext.packageName) == true,
++                clockTrusted = ClockGuard.isClockTrusted(appContext),
++                canUnlockSettings = TimeBankRepository.isUnblockWindowOpen(appContext) || nothingBlockedYet
++            )
+         }
+     }
+ 
+-    /** Removes 10 seconds from the Time Bank for testing. */
+-    fun removeTenSeconds() {
++    /**
++     * Opens RepLock's own Settings screens (App info, accessibility toggle, device admin)
++     * for 2 minutes. Only allowed during the daily window, or before anything is blocked.
++     * [onResult] receives true if the unlock was granted.
++     */
++    fun unlockSettingsTemporarily(onResult: (Boolean) -> Unit) {
+         viewModelScope.launch {
+-            // Use negative addition to subtract; the repository clamps to 0
+-            repository.addEarnedSeconds(-10)
++            // Read the real blocklist (not the UI's initial empty state)
++            val nothingBlockedYet = repository.blockedPackages.first().isEmpty()
++            val allowed = TimeBankRepository.isUnblockWindowOpen(appContext) || nothingBlockedYet
++            if (allowed) AppBlockerService.unlockSettings()
++            refreshProtection()
++            onResult(allowed)
+         }
+     }
+ }
+diff --git a/app/src/main/java/com/replock/app/ui/picker/AppPickerScreen.kt b/app/src/main/java/com/replock/app/ui/picker/AppPickerScreen.kt
+--- a/app/src/main/java/com/replock/app/ui/picker/AppPickerScreen.kt	2026-11-29 18:29:04.953158624 +0530
++++ b/app/src/main/java/com/replock/app/ui/picker/AppPickerScreen.kt	2026-11-29 18:28:39.914890905 +0530
+@@ -40,6 +40,7 @@
+ import androidx.compose.runtime.getValue
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.graphics.asImageBitmap
+ import androidx.compose.ui.graphics.painter.BitmapPainter
+ import androidx.compose.ui.text.font.FontWeight
+@@ -173,7 +174,7 @@
+                     CircularProgressIndicator()
+                 }
+             } else {
+-                val canUnblock = TimeBankRepository.isUnblockWindowOpen()
++                val canUnblock = TimeBankRepository.isUnblockWindowOpen(LocalContext.current)
+                 LazyColumn(
+                     modifier = Modifier.fillMaxSize()
+                 ) {
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+--- a/app/src/main/res/values/strings.xml	2026-11-29 18:29:00.642229382 +0530
++++ b/app/src/main/res/values/strings.xml	2026-11-29 18:28:39.889224728 +0530
+@@ -2,4 +2,5 @@
+ <resources>
+     <string name="app_name">RepLock</string>
+     <string name="accessibility_service_description">RepLock uses this service to detect when you open a blocked app and redirect you to the home screen. It only reads which app is in the foreground — it never reads your screen content, passwords, or personal data.</string>
++    <string name="device_admin_description">Prevents RepLock from being uninstalled outside the daily 2:00–2:30 PM unlock window. RepLock requests no admin policies and can\'t lock, wipe or change your phone.</string>
+ </resources>
+diff --git a/app/src/main/res/xml/data_extraction_rules.xml b/app/src/main/res/xml/data_extraction_rules.xml
+--- a/app/src/main/res/xml/data_extraction_rules.xml	1970-01-01 05:30:00.000000000 +0530
++++ b/app/src/main/res/xml/data_extraction_rules.xml	2026-11-29 18:28:39.944283466 +0530
+@@ -0,0 +1,18 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Never back up or restore the Time Bank: restoring an old backup would refill earned time. -->
++<data-extraction-rules>
++    <cloud-backup>
++        <exclude domain="root" path="." />
++        <exclude domain="file" path="." />
++        <exclude domain="database" path="." />
++        <exclude domain="sharedpref" path="." />
++        <exclude domain="external" path="." />
++    </cloud-backup>
++    <device-transfer>
++        <exclude domain="root" path="." />
++        <exclude domain="file" path="." />
++        <exclude domain="database" path="." />
++        <exclude domain="sharedpref" path="." />
++        <exclude domain="external" path="." />
++    </device-transfer>
++</data-extraction-rules>
+diff --git a/app/src/main/res/xml/device_admin.xml b/app/src/main/res/xml/device_admin.xml
+--- a/app/src/main/res/xml/device_admin.xml	1970-01-01 05:30:00.000000000 +0530
++++ b/app/src/main/res/xml/device_admin.xml	2026-11-29 18:28:39.936509207 +0530
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- No policies: RepLock is a device admin only so it can't be uninstalled on impulse. -->
++<device-admin>
++    <uses-policies />
++</device-admin>
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+--- a/gradle/libs.versions.toml	2026-11-29 18:29:00.641291562 +0530
++++ b/gradle/libs.versions.toml	2026-11-29 18:28:39.877060101 +0530
+@@ -9,7 +9,7 @@
+ datastorePreferences = "1.1.1"
+ coroutines = "1.9.0"
+ camerax = "1.4.1"
+-mediapipeTasksVision = "0.10.14"
++mediapipeTasksVision = "0.10.35"
+ 
+ [libraries]
+ androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }

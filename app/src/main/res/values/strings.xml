@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RepLock</string>
+    <string name="accessibility_service_description">RepLock uses this service to detect when you open a blocked app and redirect you to the home screen. It only reads which app is in the foreground — it never reads your screen content, passwords, or personal data.</string>
+    <string name="device_admin_description">Prevents RepLock from being uninstalled outside the daily 2:00–2:30 PM unlock window. RepLock requests no admin policies and can\'t lock, wipe or change your phone.</string>
+</resources>

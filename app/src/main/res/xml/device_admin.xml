@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- No policies: RepLock is a device admin only so it can't be uninstalled on impulse. -->
+<device-admin>
+    <uses-policies />
+</device-admin>
