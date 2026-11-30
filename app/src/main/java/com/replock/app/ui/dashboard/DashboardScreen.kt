@@ -81,6 +81,7 @@ fun DashboardScreen(
     val protection by viewModel.protection.collectAsStateWithLifecycle()
     val fitness by viewModel.fitnessStats.collectAsStateWithLifecycle()
     var showEmergencyDialog by remember { mutableStateOf(false) }
+    var showReleaseDialog by remember { mutableStateOf(false) }
     val context = LocalContext.current
 
     // Re-check blocker status every time the screen resumes
@@ -115,6 +116,36 @@ fun DashboardScreen(
                 TextButton(onClick = { showEmergencyDialog = false }) {
                     Text("Cancel")
                 }
+            }
+        )
+    }
+
+    if (showReleaseDialog) {
+        AlertDialog(
+            onDismissRequest = { showReleaseDialog = false },
+            title = { Text("Release Device Owner?") },
+            text = {
+                Text(
+                    "All blocked apps are unsuspended, RepLock can be uninstalled again and " +
+                        "Device Owner mode is removed. Re-activating needs adb (and no accounts on the phone)."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showReleaseDialog = false
+                        viewModel.releaseDeviceOwner { released ->
+                            Toast.makeText(
+                                context,
+                                if (released) "Device Owner released" else "Finish a workout goal first",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                ) { Text("Release", color = BlockedRed) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showReleaseDialog = false }) { Text("Cancel") }
             }
         )
     }
@@ -201,6 +232,11 @@ fun DashboardScreen(
                     )
                 },
                 onAllowBackground = { context.openBatterySettings() },
+                onUsageAccess = {
+                    context.startActivity(
+                        Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                },
                 onFixClock = {
                     context.startActivity(
                         Intent(Settings.ACTION_DATE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -219,6 +255,15 @@ fun DashboardScreen(
             )
 
             Spacer(modifier = Modifier.height(16.dp))
+
+            // ── Device Owner escape hatch ───────────────────────────────
+            if (protection.isDeviceOwner) {
+                ReleaseDeviceOwnerCard(
+                    enabled = protection.canReleaseDeviceOwner,
+                    onRelease = { showReleaseDialog = true }
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+            }
 
             // ── Time Bank Balance ───────────────────────────────────────
             TimeBankCard(state = state)
@@ -264,7 +309,7 @@ fun DashboardScreen(
 
 private enum class HealthItem(val label: String) {
     ACCESSIBILITY("Accessibility"),
-    DEVICE_ADMIN("Device admin"),
+    DEVICE_ADMIN("Device admin / owner"),
     OVERLAY("Display over apps"),
     BATTERY("Unrestricted battery")
 }
@@ -338,6 +383,7 @@ private fun ProtectionCard(
     protection: ProtectionState,
     onEnableUninstallProtection: () -> Unit,
     onAllowBackground: () -> Unit,
+    onUsageAccess: () -> Unit,
     onFixClock: () -> Unit,
     onUnlockSettings: () -> Unit
 ) {
@@ -355,7 +401,8 @@ private fun ProtectionCard(
 
             ProtectionRow(
                 ok = protection.uninstallProtected,
-                okText = "Uninstall protection on",
+                okText = if (protection.isDeviceOwner) "Device Owner: uninstall blocked, apps suspended"
+                else "Uninstall protection on",
                 fixText = "Uninstall protection off",
                 actionLabel = "Turn on",
                 onAction = onEnableUninstallProtection
@@ -367,6 +414,22 @@ private fun ProtectionCard(
                 actionLabel = "Allow",
                 onAction = onAllowBackground
             )
+            ProtectionRow(
+                ok = protection.usageAccess,
+                okText = "Power-saving fallback guard ready",
+                fixText = "Allow usage access (works in power saving)",
+                actionLabel = "Allow",
+                onAction = onUsageAccess
+            )
+            if (protection.selfHealing) {
+                ProtectionRow(
+                    ok = true,
+                    okText = "Accessibility self-heal on",
+                    fixText = "",
+                    actionLabel = "",
+                    onAction = {}
+                )
+            }
             ProtectionRow(
                 ok = protection.clockTrusted,
                 okText = "Automatic date & time on",
@@ -416,6 +479,37 @@ private fun ProtectionRow(
         )
         if (!ok) {
             TextButton(onClick = onAction) { Text(actionLabel) }
+        }
+    }
+}
+
+// ── Release Device Owner ────────────────────────────────────────────────
+
+@Composable
+private fun ReleaseDeviceOwnerCard(enabled: Boolean, onRelease: () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
+            Text(
+                text = "Device Owner mode",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = if (enabled) "Workout done — you can release Device Owner for the next 15 minutes."
+                else "To release Device Owner, finish one full workout goal first.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = onRelease,
+                enabled = enabled,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Release Device Owner") }
         }
     }
 }

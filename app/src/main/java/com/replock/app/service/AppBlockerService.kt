@@ -32,6 +32,22 @@ class AppBlockerService : AccessibilityService() {
     companion object {
         private const val TAG = "RepLockTamper"
 
+        /** True while the accessibility service is bound; read by [PowerSaveGuard]. */
+        @Volatile
+        var isConnected: Boolean = false
+            private set
+
+        /**
+         * ColorOS battery / Super Power Saving packages. Never blocked or scanned for
+         * tamper text, so the user can always switch Super Power Saving on and off.
+         */
+        val powerSavingPackages = setOf(
+            "com.coloros.superpowersaving",
+            "com.oplus.battery",
+            "com.coloros.oppoguardelf",
+            "com.oplus.powermonitor"
+        )
+
         @Volatile
         var settingsUnlockedUntilMs: Long = 0L
 
@@ -121,9 +137,6 @@ class AppBlockerService : AccessibilityService() {
         "device administrator"
     )
 
-    /** Home launcher — its long-press menu offers "Uninstall" / "App info". */
-    private var launcherPackage: String? = null
-
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
@@ -134,9 +147,9 @@ class AppBlockerService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        isConnected = true
         repository = (application as RepLockApplication).timeBankRepository
         safetyAllowlist = buildSafetyAllowlist()
-        launcherPackage = resolveLauncherPackage()
 
         serviceScope.launch {
             repository.blockedPackages.collect { packages ->
@@ -168,12 +181,18 @@ class AppBlockerService : AccessibilityService() {
 
         val eventPkg = event.packageName?.toString() ?: return
         if (isTransientOverlay(eventPkg)) return
+        if (eventPkg in powerSavingPackages) return
         if (isBankingApp(eventPkg)) return
 
         // ---- Anti-Tamper Check ----
         if (isSettingsOrSystemPackage(eventPkg)) {
-            val root = rootInActiveWindow ?: event.source
-            if (root != null) {
+            // Only read the window that belongs to the event's package. During app switches
+            // the active window can already be ANOTHER app (e.g. RepLock's own dashboard,
+            // which mentions "uninstall protection"), and scanning it caused RepLock to
+            // kick itself to the home screen.
+            val activeRoot = rootInActiveWindow
+            val root = if (activeRoot?.packageName?.toString() == eventPkg) activeRoot else event.source
+            if (root != null && root.packageName?.toString() == eventPkg) {
                 val allText = collectNodeTexts(root).joinToString(" ").lowercase()
                 Log.d(TAG, "pkg=$eventPkg text=${allText.take(120)}")
 
@@ -191,7 +210,9 @@ class AppBlockerService : AccessibilityService() {
     // ---- Anti-Tamper Helper Methods ----
 
     private fun isSettingsOrSystemPackage(pkg: String): Boolean {
-        if (pkg == launcherPackage) return true
+        // RepLock's own screens are never tamper screens
+        if (pkg == packageName) return false
+        if (pkg in powerSavingPackages) return false
         val lower = pkg.lowercase()
         return lower.contains("settings") ||
             lower.contains("appdetail") ||
@@ -286,7 +307,7 @@ class AppBlockerService : AccessibilityService() {
                         val root = window.root ?: continue
                         val pkg = root.packageName?.toString()
                         if (!pkg.isNullOrBlank()) {
-                            if (isBankingApp(pkg)) continue
+                            if (isBankingApp(pkg) || pkg in powerSavingPackages) continue
                             visibleAppPackages.add(pkg)
 
                             // Anti-Tamper check across visible windows
@@ -411,27 +432,12 @@ class AppBlockerService : AccessibilityService() {
     }
 
     private fun isTransientOverlay(packageName: String): Boolean {
-        if (packageName == "com.android.systemui") return true
         val lower = packageName.lowercase()
-        return lower.contains("inputmethod") ||
+        // Status bar, notification shade, ColorOS systemui plugins (clock / weather widgets)
+        return lower.contains("systemui") ||
+            lower.contains("inputmethod") ||
             lower.contains("keyboard") ||
             lower.contains("gboard")
-    }
-
-    private fun resolveLauncherPackage(): String? {
-        val homeIntent = Intent(Intent.ACTION_MAIN).apply {
-            addCategory(Intent.CATEGORY_HOME)
-        }
-        val homeResolve = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            packageManager.resolveActivity(
-                homeIntent,
-                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
-            )
-        } else {
-            @Suppress("DEPRECATION")
-            packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
-        }
-        return homeResolve?.activityInfo?.packageName
     }
 
     private fun buildSafetyAllowlist(): Set<String> {
@@ -439,6 +445,7 @@ class AppBlockerService : AccessibilityService() {
             applicationContext.packageName,
             "com.android.providers.settings"
         )
+        allowlist.addAll(powerSavingPackages)
         val homeIntent = Intent(Intent.ACTION_MAIN).apply {
             addCategory(Intent.CATEGORY_HOME)
         }
@@ -460,6 +467,7 @@ class AppBlockerService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        isConnected = false
         super.onDestroy()
         stopCountdown()
         try {

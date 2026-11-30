@@ -78,6 +78,9 @@ class TimeBankRepository(private val context: Context) {
         val TODAY_PLANK_SECONDS = intPreferencesKey("today_plank_seconds")
         val STREAK_DAYS = intPreferencesKey("current_streak_days")
         val LAST_STREAK_DATE = stringPreferencesKey("last_streak_date")
+
+        /** Wall-clock time of the last completed workout goal (gates "Release Device Owner"). */
+        val LAST_GOAL_AT_MS = longPreferencesKey("last_goal_completed_at_ms")
     }
 
     private val dateFormatter = DateTimeFormatter.ISO_LOCAL_DATE
@@ -205,6 +208,11 @@ class TimeBankRepository(private val context: Context) {
         return granted
     }
 
+    /** When the last workout goal was completed (0 if never). */
+    val lastGoalCompletedAtMs: Flow<Long> = context.dataStore.data.map { prefs ->
+        prefs[Keys.LAST_GOAL_AT_MS] ?: 0L
+    }
+
     // ── Fitness Log & Escalating Unlock Cost ────────────────────────────
 
     /**
@@ -291,6 +299,7 @@ class TimeBankRepository(private val context: Context) {
                 else -> prefs[Keys.STREAK_DAYS] = 1
             }
             prefs[Keys.LAST_STREAK_DATE] = todayStr
+            prefs[Keys.LAST_GOAL_AT_MS] = System.currentTimeMillis()
         }
         return unlocks
     }

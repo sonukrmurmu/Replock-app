@@ -8,6 +8,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.navigation.compose.rememberNavController
+import com.replock.app.service.AccessibilityWatchdog
+import com.replock.app.service.GuardService
 import com.replock.app.ui.dashboard.DashboardViewModel
 import com.replock.app.ui.navigation.RepLockNavGraph
 import com.replock.app.ui.picker.AppPickerViewModel
@@ -18,6 +20,13 @@ import com.replock.app.ui.theme.RepLockTheme
  * Uses Jetpack Compose for all UI rendering.
  */
 class MainActivity : ComponentActivity() {
+
+    override fun onResume() {
+        super.onResume()
+        // Foreground start is always allowed; keeps the guard alive after a ColorOS kill.
+        GuardService.start(this)
+        AccessibilityWatchdog.heal(this)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

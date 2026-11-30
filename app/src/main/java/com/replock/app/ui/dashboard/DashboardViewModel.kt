@@ -8,7 +8,10 @@ import androidx.lifecycle.viewModelScope
 import com.replock.app.data.ClockGuard
 import com.replock.app.data.DailyFitnessStats
 import com.replock.app.data.TimeBankRepository
+import com.replock.app.service.AccessibilityWatchdog
 import com.replock.app.service.AppBlockerService
+import com.replock.app.service.DeviceOwnerEnforcer
+import com.replock.app.service.PowerSaveGuard
 import com.replock.app.service.RepLockDeviceAdminReceiver
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -62,9 +65,20 @@ data class ProtectionState(
     val clockTrusted: Boolean = false,
     val canUnlockSettings: Boolean = false,
     val canDrawOverlays: Boolean = false,
+    /** RepLock is the Device Owner (OS-level suspension + uninstall block). */
+    val isDeviceOwner: Boolean = false,
+    /** Usage access granted, so the power-save fallback guard can see the foreground app. */
+    val usageAccess: Boolean = false,
+    /** WRITE_SECURE_SETTINGS granted over adb, so accessibility re-enables itself. */
+    val selfHealing: Boolean = false,
+    /** A workout goal was finished in the last [RELEASE_WINDOW_MS]; unlocks "Release Device Owner". */
+    val canReleaseDeviceOwner: Boolean = false,
     /** False until the first ON_RESUME check finishes (avoids a false alarm on launch). */
     val checked: Boolean = false
 )
+
+/** How long after finishing a workout goal "Release Device Owner" stays available. */
+const val RELEASE_WINDOW_MS = 15 * 60 * 1000L
 
 /**
  * ViewModel for the Dashboard screen.
@@ -139,14 +153,34 @@ class DashboardViewModel(
         viewModelScope.launch {
             val nothingBlockedYet = repository.blockedPackages.first().isEmpty()
             val power = appContext.getSystemService(PowerManager::class.java)
+            val isOwner = DeviceOwnerEnforcer.isDeviceOwner(appContext)
+            val sinceGoal = System.currentTimeMillis() - repository.lastGoalCompletedAtMs.first()
             _protection.value = ProtectionState(
-                uninstallProtected = RepLockDeviceAdminReceiver.isActive(appContext),
+                uninstallProtected = RepLockDeviceAdminReceiver.isActive(appContext) || isOwner,
+                isDeviceOwner = isOwner,
+                usageAccess = PowerSaveGuard.hasUsageAccess(appContext),
+                selfHealing = AccessibilityWatchdog.canSelfHeal(appContext),
+                canReleaseDeviceOwner = isOwner && sinceGoal in 0..RELEASE_WINDOW_MS,
                 batteryUnrestricted = power?.isIgnoringBatteryOptimizations(appContext.packageName) == true,
                 clockTrusted = ClockGuard.isClockTrusted(appContext),
                 canUnlockSettings = TimeBankRepository.isUnblockWindowOpen(appContext) || nothingBlockedYet,
                 canDrawOverlays = Settings.canDrawOverlays(appContext),
                 checked = true
             )
+        }
+    }
+
+    /**
+     * Escape hatch: gives up Device Owner (unsuspends apps, allows uninstall). Only works
+     * within [RELEASE_WINDOW_MS] of finishing a workout goal.
+     */
+    fun releaseDeviceOwner(onResult: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val sinceGoal = System.currentTimeMillis() - repository.lastGoalCompletedAtMs.first()
+            val released = sinceGoal in 0..RELEASE_WINDOW_MS &&
+                DeviceOwnerEnforcer.releaseDeviceOwner(appContext)
+            refreshProtection()
+            onResult(released)
         }
     }
 
