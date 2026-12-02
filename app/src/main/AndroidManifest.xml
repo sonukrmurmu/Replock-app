@@ -33,9 +33,34 @@
 
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
+    <!-- Android 11+ package visibility: launcher apps, UPI handlers, banking / govt apps -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="upi" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="upi" android:host="pay" />
+        </intent>
+        <package android:name="com.phonepe.app" />
+        <package android:name="cris.org.in.prs.ima" />
+        <package android:name="org.cris.aikyam" />
+        <package android:name="com.google.android.apps.nbu.paisa.user" />
+        <package android:name="net.one97.paytm" />
+        <package android:name="in.org.npci.upiapp" />
+        <package android:name="com.sbi.lotusintouch" />
+        <package android:name="com.sbi.SBIFreedomPlus" />
+    </queries>
+
     <application
         android:name=".RepLockApplication"
         android:allowBackup="false"
+        android:testOnly="false"
         android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
@@ -106,6 +131,20 @@
                 <action android:name="android.os.action.POWER_SAVE_MODE_CHANGED" />
                 <action android:name="com.replock.app.action.GUARD_TICK" />
                 <action android:name="com.replock.app.action.RESUSPEND" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Midnight exercise-level reset; also re-applies Device Owner policies after an update -->
+        <receiver
+            android:name=".service.DailyResetReceiver"
+            android:directBootAware="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.DATE_CHANGED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="com.replock.app.action.MIDNIGHT_RESET" />
             </intent-filter>
         </receiver>
     </application>

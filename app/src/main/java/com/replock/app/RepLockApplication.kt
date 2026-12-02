@@ -1,10 +1,18 @@
 package com.replock.app
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.UserManager
+import androidx.core.content.ContextCompat
+import com.replock.app.data.DailyReset
 import com.replock.app.data.InstalledAppsProvider
 import com.replock.app.data.TimeBankRepository
 import com.replock.app.service.AccessibilityWatchdog
 import com.replock.app.service.DeviceOwnerEnforcer
+import com.replock.app.service.SensitiveAppDetector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,11 +45,41 @@ class RepLockApplication : Application() {
         installedAppsProvider = InstalledAppsProvider(this)
 
         AccessibilityWatchdog.heal(this)
-
-        // Device Owner only (each call is a no-op otherwise): keep OS-level suspension
-        // in step with blocklist changes and with the Time Bank emptying / being refilled.
         DeviceOwnerEnforcer.applyBasePolicies(this)
+        DailyReset.scheduleNextMidnight(this)
+
+        // DataStore is in credential-encrypted storage: wait for the first unlock after boot.
+        val userManager = getSystemService(UserManager::class.java)
+        if (userManager?.isUserUnlocked != false) {
+            startSuspensionSync()
+        } else {
+            ContextCompat.registerReceiver(
+                this,
+                object : BroadcastReceiver() {
+                    override fun onReceive(context: Context, intent: Intent) {
+                        unregisterReceiver(this)
+                        startSuspensionSync()
+                    }
+                },
+                IntentFilter(Intent.ACTION_USER_UNLOCKED),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        }
+    }
+
+    /**
+     * Device Owner only (each call is a no-op otherwise): keep OS-level suspension in step
+     * with blocklist changes and with the Time Bank emptying / being refilled.
+     */
+    private fun startSuspensionSync() {
+        // Blocked apps are never treated as sensitive (no accessibility pause for them).
         appScope.launch {
+            timeBankRepository.blockedPackages.collect {
+                SensitiveAppDetector.onBlockedPackagesChanged(this@RepLockApplication, it)
+            }
+        }
+        appScope.launch {
+            DailyReset.ensureDailyResetIfNeeded(this@RepLockApplication)
             combine(timeBankRepository.blockedPackages, timeBankRepository.earnedSeconds) { blocked, earned ->
                 blocked to earned
             }

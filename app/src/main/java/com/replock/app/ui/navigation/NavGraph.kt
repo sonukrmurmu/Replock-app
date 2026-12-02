@@ -9,6 +9,7 @@ import com.replock.app.ui.dashboard.DashboardScreen
 import com.replock.app.ui.dashboard.DashboardViewModel
 import com.replock.app.ui.picker.AppPickerScreen
 import com.replock.app.ui.picker.AppPickerViewModel
+import com.replock.app.ui.sensitive.SensitiveAppsScreen
 import com.replock.app.ui.workout.WorkoutScreen
 
 /** Navigation route constants. */
@@ -16,6 +17,7 @@ object Routes {
     const val DASHBOARD = "dashboard"
     const val APP_PICKER = "app_picker"
     const val WORKOUT = "workout"
+    const val SENSITIVE_APPS = "sensitive_apps"
 }
 
 /**
@@ -41,6 +43,9 @@ fun RepLockNavGraph(
                 },
                 onNavigateToWorkout = {
                     navController.navigate(Routes.WORKOUT)
+                },
+                onNavigateToSensitiveApps = {
+                    navController.navigate(Routes.SENSITIVE_APPS)
                 }
             )
         }
@@ -52,6 +57,10 @@ fun RepLockNavGraph(
                     navController.popBackStack()
                 }
             )
+        }
+
+        composable(Routes.SENSITIVE_APPS) {
+            SensitiveAppsScreen(onNavigateBack = { navController.popBackStack() })
         }
 
         composable(Routes.WORKOUT) {

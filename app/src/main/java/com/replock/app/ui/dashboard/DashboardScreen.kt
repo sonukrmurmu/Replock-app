@@ -1,6 +1,17 @@
 package com.replock.app.ui.dashboard
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.graphics.Color
+import com.replock.app.service.AuditAction
+import com.replock.app.service.AuditItem
+import com.replock.app.service.AuditStatus
+import com.replock.app.service.ProtectionAudit
+import kotlinx.coroutines.delay
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -74,14 +85,15 @@ import com.replock.app.ui.theme.TimeBankGreenDark
 fun DashboardScreen(
     viewModel: DashboardViewModel,
     onNavigateToAppPicker: () -> Unit,
-    onNavigateToWorkout: () -> Unit
+    onNavigateToWorkout: () -> Unit,
+    onNavigateToSensitiveApps: () -> Unit = {}
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val isEmergencyAvailable by viewModel.isEmergencyAvailableToday.collectAsStateWithLifecycle()
     val protection by viewModel.protection.collectAsStateWithLifecycle()
     val fitness by viewModel.fitnessStats.collectAsStateWithLifecycle()
+    val audit by viewModel.audit.collectAsStateWithLifecycle()
     var showEmergencyDialog by remember { mutableStateOf(false) }
-    var showReleaseDialog by remember { mutableStateOf(false) }
     val context = LocalContext.current
 
     // Re-check blocker status every time the screen resumes
@@ -95,6 +107,18 @@ fun DashboardScreen(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { viewModel.updateBlockerStatus() }
+
+    // Live countdown for the accessibility pause row.
+    LaunchedEffect(protection.accessibilityResumesAtMs) {
+        while (protection.accessibilityResumesAtMs > 0L) {
+            delay(1_000L)
+            viewModel.refreshAudit()
+        }
     }
 
     if (showEmergencyDialog) {
@@ -116,36 +140,6 @@ fun DashboardScreen(
                 TextButton(onClick = { showEmergencyDialog = false }) {
                     Text("Cancel")
                 }
-            }
-        )
-    }
-
-    if (showReleaseDialog) {
-        AlertDialog(
-            onDismissRequest = { showReleaseDialog = false },
-            title = { Text("Release Device Owner?") },
-            text = {
-                Text(
-                    "All blocked apps are unsuspended, RepLock can be uninstalled again and " +
-                        "Device Owner mode is removed. Re-activating needs adb (and no accounts on the phone)."
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showReleaseDialog = false
-                        viewModel.releaseDeviceOwner { released ->
-                            Toast.makeText(
-                                context,
-                                if (released) "Device Owner released" else "Finish a workout goal first",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    }
-                ) { Text("Release", color = BlockedRed) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showReleaseDialog = false }) { Text("Cancel") }
             }
         )
     }
@@ -177,7 +171,7 @@ fun DashboardScreen(
 
             // ── Permission Health Check (ColorOS / realme) ──────────────
             val missing = buildList {
-                if (!state.isBlockerEnabled) add(HealthItem.ACCESSIBILITY)
+                if (!state.isBlockerEnabled && protection.accessibilityResumesAtMs == 0L) add(HealthItem.ACCESSIBILITY)
                 if (!protection.uninstallProtected) add(HealthItem.DEVICE_ADMIN)
                 if (!protection.canDrawOverlays) add(HealthItem.OVERLAY)
                 if (!protection.batteryUnrestricted) add(HealthItem.BATTERY)
@@ -242,6 +236,25 @@ fun DashboardScreen(
                         Intent(Settings.ACTION_DATE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     )
                 },
+                audit = audit,
+                onAuditAction = { action ->
+                    when (action) {
+                        AuditAction.GRANT_CAMERA -> permissionLauncher.launch(Manifest.permission.CAMERA)
+                        AuditAction.GRANT_NOTIFICATIONS ->
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        AuditAction.USAGE_ACCESS -> context.startActivity(
+                            Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                        AuditAction.BATTERY -> context.openBatterySettings()
+                        AuditAction.RESYNC -> viewModel.resyncDeviceOwner()
+                    }
+                },
+                onResync = {
+                    viewModel.resyncDeviceOwner()
+                    Toast.makeText(context, "Device Owner writes re-synced", Toast.LENGTH_SHORT).show()
+                },
                 onUnlockSettings = {
                     viewModel.unlockSettingsTemporarily { granted ->
                         Toast.makeText(
@@ -256,14 +269,23 @@ fun DashboardScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // ── Device Owner escape hatch ───────────────────────────────
-            if (protection.isDeviceOwner) {
-                ReleaseDeviceOwnerCard(
-                    enabled = protection.canReleaseDeviceOwner,
-                    onRelease = { showReleaseDialog = true }
-                )
-                Spacer(modifier = Modifier.height(16.dp))
-            }
+            // ── Banking auto-pause ──────────────────────────────────────
+            AccessibilityPauseCard(
+                resumesAtMs = protection.accessibilityResumesAtMs,
+                onPause = {
+                    viewModel.pauseAccessibility { ok ->
+                        Toast.makeText(
+                            context,
+                            if (ok) "Accessibility paused for 10 minutes"
+                            else "Needs WRITE_SECURE_SETTINGS (adb pm grant)",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                },
+                onOpenSensitiveApps = onNavigateToSensitiveApps
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
 
             // ── Time Bank Balance ───────────────────────────────────────
             TimeBankCard(state = state)
@@ -385,6 +407,9 @@ private fun ProtectionCard(
     onAllowBackground: () -> Unit,
     onUsageAccess: () -> Unit,
     onFixClock: () -> Unit,
+    audit: ProtectionAudit,
+    onAuditAction: (AuditAction) -> Unit,
+    onResync: () -> Unit,
     onUnlockSettings: () -> Unit
 ) {
     Card(
@@ -438,6 +463,9 @@ private fun ProtectionCard(
                 onAction = onFixClock
             )
 
+            Spacer(modifier = Modifier.height(12.dp))
+            SystemHealthSection(audit = audit, onAction = onAuditAction, onResync = onResync)
+
             Spacer(modifier = Modifier.height(8.dp))
             OutlinedButton(
                 onClick = onUnlockSettings,
@@ -483,33 +511,130 @@ private fun ProtectionRow(
     }
 }
 
-// ── Release Device Owner ────────────────────────────────────────────────
+// ── System & Device Owner Health ────────────────────────────────────────
 
 @Composable
-private fun ReleaseDeviceOwnerCard(enabled: Boolean, onRelease: () -> Unit) {
+private fun SystemHealthSection(
+    audit: ProtectionAudit,
+    onAction: (AuditAction) -> Unit,
+    onResync: () -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val problems = audit.all.count { it.status == AuditStatus.MISSING }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = if (audit.healthy) Icons.Default.Shield else Icons.Default.Warning,
+                contentDescription = null,
+                tint = if (audit.healthy) TimeBankGreen else BlockedRed,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text("System & Device Owner Health", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = if (audit.healthy) "All Systems & Writes Verified" else "$problems check(s) need attention",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (audit.healthy) TimeBankGreen else BlockedRed
+                )
+            }
+            Text(if (expanded) "Hide" else "Details", style = MaterialTheme.typography.labelMedium)
+        }
+        if (expanded) {
+            AuditGroup("Permissions & settings", audit.permissions, onAction)
+            AuditGroup("Device Owner writes", audit.deviceOwner, onAction)
+            OutlinedButton(onClick = onResync, modifier = Modifier.fillMaxWidth()) {
+                Text("Re-Sync All Device Owner Writes")
+            }
+        }
+    }
+}
+
+@Composable
+private fun AuditGroup(title: String, items: List<AuditItem>, onAction: (AuditAction) -> Unit) {
+    Spacer(modifier = Modifier.height(6.dp))
+    Text(title, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
+    items.forEach { item ->
+        val color = when (item.status) {
+            AuditStatus.PASS -> TimeBankGreen
+            AuditStatus.PAUSED -> Color(0xFFFFB300)
+            AuditStatus.MISSING -> BlockedRed
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = item.status.name,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = color,
+                modifier = Modifier.width(64.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(item.label, style = MaterialTheme.typography.bodySmall)
+                if (item.detail.isNotBlank()) {
+                    Text(
+                        item.detail,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                    )
+                }
+            }
+            val action = item.action
+            if (item.status == AuditStatus.MISSING && action != null) {
+                TextButton(onClick = { onAction(action) }) {
+                    Text(if (action == AuditAction.GRANT_CAMERA) "Grant Camera" else "Fix")
+                }
+            }
+        }
+    }
+}
+
+// ── Accessibility pause (banking / UPI apps) ────────────────────────────
+
+@Composable
+private fun AccessibilityPauseCard(
+    resumesAtMs: Long,
+    onPause: () -> Unit,
+    onOpenSensitiveApps: () -> Unit
+) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
             Text(
-                text = "Device Owner mode",
+                text = "Banking & UPI apps",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = if (enabled) "Workout done — you can release Device Owner for the next 15 minutes."
-                else "To release Device Owner, finish one full workout goal first.",
+                text = if (resumesAtMs > 0L) {
+                    val time = java.time.Instant.ofEpochMilli(resumesAtMs)
+                        .atZone(java.time.ZoneId.systemDefault()).toLocalTime()
+                        .format(java.time.format.DateTimeFormatter.ofPattern("h:mm a"))
+                    "Accessibility paused — back on around $time. Blocked apps stay blocked."
+                } else {
+                    "Accessibility turns off automatically while a banking / UPI app is open, " +
+                        "and back on 10 minutes after you leave it."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
             )
             Spacer(modifier = Modifier.height(8.dp))
-            OutlinedButton(
-                onClick = onRelease,
-                enabled = enabled,
-                modifier = Modifier.fillMaxWidth()
-            ) { Text("Release Device Owner") }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onPause, modifier = Modifier.weight(1f)) {
+                    Text("Pause Accessibility (10 min)", textAlign = TextAlign.Center)
+                }
+                OutlinedButton(onClick = onOpenSensitiveApps, modifier = Modifier.weight(1f)) {
+                    Text("Sensitive Apps", textAlign = TextAlign.Center)
+                }
+            }
         }
     }
 }

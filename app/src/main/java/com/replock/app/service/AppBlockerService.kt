@@ -17,6 +17,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Toast
 import com.replock.app.MainActivity
 import com.replock.app.RepLockApplication
+import com.replock.app.data.ClockGuard
 import com.replock.app.data.TimeBankRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -154,6 +155,7 @@ class AppBlockerService : AccessibilityService() {
         serviceScope.launch {
             repository.blockedPackages.collect { packages ->
                 blockedPackages = packages
+                SensitiveAppDetector.blockedPackages = packages
                 evaluateVisibleWindows(fallbackPkg = null)
             }
         }
@@ -161,6 +163,13 @@ class AppBlockerService : AccessibilityService() {
             repository.earnedSeconds.collect { seconds ->
                 earnedSeconds = seconds
             }
+        }
+
+        // Re-enabled while a banking app is still open? Pause again right away.
+        val activePkg = rootInActiveWindow?.packageName?.toString()
+        if (SensitiveAppDetector.isSensitive(this, activePkg)) {
+            shutOffForSensitiveApp(activePkg)
+            return
         }
 
         val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
@@ -175,6 +184,26 @@ class AppBlockerService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val type = event.eventType
+
+        // ---- FIRST: banking / UPI app → accessibility off instantly (before any traversal) ----
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        ) {
+            val sensitive = SensitiveAppDetector.getSensitivePackages(this)
+            val fromEvent = event.packageName?.toString()
+            val hit = when {
+                fromEvent != null && fromEvent in sensitive -> fromEvent
+                type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ->
+                    rootInActiveWindow?.packageName?.toString()?.takeIf { it in sensitive }
+                else -> null
+            }
+            if (hit != null) {
+                shutOffForSensitiveApp(hit)
+                return
+            }
+        }
+
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) return
@@ -205,6 +234,18 @@ class AppBlockerService : AccessibilityService() {
         }
 
         evaluateVisibleWindows(fallbackPkg = eventPkg)
+    }
+
+    /** Saves the cooldown start (commit), removes RepLock's component and unbinds at once. */
+    private fun shutOffForSensitiveApp(pkg: String?) {
+        stopCountdown()
+        AccessibilityPause.onSensitiveSeen(this, pkg)
+        GuardService.start(this)
+        try {
+            disableSelf()
+        } catch (e: Exception) {
+            Log.w(TAG, "disableSelf failed", e)
+        }
     }
 
     // ---- Anti-Tamper Helper Methods ----
@@ -253,6 +294,13 @@ class AppBlockerService : AccessibilityService() {
             return false
         }
 
+        // Date & Time is guarded while the clock is trusted (extra layer on top of the
+        // Device Owner DISALLOW_CONFIG_DATE_TIME). If automatic time is OFF the screen stays
+        // open, so the user can always turn it back on.
+        if (ClockGuard.isClockTrusted(this) && isDateTimeScreen(allText)) return true
+
+        // Developer Options / USB debugging are never guarded (UPI apps need them OFF,
+        // updates need them ON): they never mention RepLock, so the check below lets them through.
         // Must contain "replock" to be a RepLock-specific screen
         if (!allText.contains("replock")) return false
 
@@ -265,6 +313,15 @@ class AppBlockerService : AccessibilityService() {
 
         return isRepLockToggleScreen || isRepLockAppInfoScreen
     }
+
+    private fun isDateTimeScreen(allText: String): Boolean =
+        allText.contains("set time automatically") ||
+            allText.contains("set time zone automatically") ||
+            allText.contains("automatic date & time") ||
+            allText.contains("automatic date and time") ||
+            allText.contains("use network-provided time") ||
+            allText.contains("use location to set time zone") ||
+            (allText.contains("date & time") && allText.contains("time zone"))
 
     private fun showTamperToast() {
         val now = SystemClock.elapsedRealtime()

@@ -45,6 +45,8 @@ object AccessibilityWatchdog {
     fun heal(context: Context): Boolean {
         if (isServiceEnabled(context)) return false
         if (!canSelfHeal(context)) return false
+        // Paused for a banking app / manual pause: AccessibilityPause restores it later.
+        if (AccessibilityPause.shouldStayOff(context)) return false
         val resolver = context.contentResolver
         return try {
             val mine = serviceComponent(context)

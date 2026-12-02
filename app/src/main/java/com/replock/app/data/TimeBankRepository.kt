@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.time.LocalDate
 import java.time.LocalTime
@@ -78,9 +79,6 @@ class TimeBankRepository(private val context: Context) {
         val TODAY_PLANK_SECONDS = intPreferencesKey("today_plank_seconds")
         val STREAK_DAYS = intPreferencesKey("current_streak_days")
         val LAST_STREAK_DATE = stringPreferencesKey("last_streak_date")
-
-        /** Wall-clock time of the last completed workout goal (gates "Release Device Owner"). */
-        val LAST_GOAL_AT_MS = longPreferencesKey("last_goal_completed_at_ms")
     }
 
     private val dateFormatter = DateTimeFormatter.ISO_LOCAL_DATE
@@ -140,6 +138,9 @@ class TimeBankRepository(private val context: Context) {
             prefs[Keys.DAILY_EARNED_DATE] = today
         }
     }
+
+    /** Current Time Bank balance in seconds (one-shot read). */
+    suspend fun currentEarnedSeconds(): Long = earnedSeconds.first()
 
     /**
      * Decrements the Time Bank by 1 second, clamped to 0.
@@ -208,11 +209,6 @@ class TimeBankRepository(private val context: Context) {
         return granted
     }
 
-    /** When the last workout goal was completed (0 if never). */
-    val lastGoalCompletedAtMs: Flow<Long> = context.dataStore.data.map { prefs ->
-        prefs[Keys.LAST_GOAL_AT_MS] ?: 0L
-    }
-
     // ── Fitness Log & Escalating Unlock Cost ────────────────────────────
 
     /**
@@ -249,6 +245,29 @@ class TimeBankRepository(private val context: Context) {
             prefs[Keys.UNLOCKS_TODAY] = 0
             prefs[Keys.TODAY_TOTAL_REPS] = 0
             prefs[Keys.TODAY_PLANK_SECONDS] = 0
+        }
+    }
+
+    /**
+     * Midnight reset for the progressive exercise levels.
+     *
+     * STATS_DATE is the `lastResetDate` (YYYY-MM-DD) and UNLOCKS_TODAY the 0-indexed
+     * `dailyUnlockCount`. When the local date has moved past it, the unlock count goes back
+     * to 0 (next goal is the base level again), today's reps / plank / earned-today reset,
+     * and today's date is stored. The emergency pass is per-date already, so it resets too.
+     * Earned Time Bank minutes are kept. Uses the same [ClockGuard] check as before.
+     */
+    suspend fun ensureDailyResetIfNeeded() {
+        val today = LocalDate.now()
+        val stored = context.dataStore.data.first()
+        if (!isNewStatsDay(stored, today)) return
+        context.dataStore.edit { prefs ->
+            rollStatsDay(prefs)
+            val todayStr = today.format(dateFormatter)
+            if (prefs[Keys.DAILY_EARNED_DATE] != todayStr) {
+                prefs[Keys.DAILY_EARNED_SECONDS] = 0L
+                prefs[Keys.DAILY_EARNED_DATE] = todayStr
+            }
         }
     }
 
@@ -299,7 +318,6 @@ class TimeBankRepository(private val context: Context) {
                 else -> prefs[Keys.STREAK_DAYS] = 1
             }
             prefs[Keys.LAST_STREAK_DATE] = todayStr
-            prefs[Keys.LAST_GOAL_AT_MS] = System.currentTimeMillis()
         }
         return unlocks
     }

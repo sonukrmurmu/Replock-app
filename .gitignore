@@ -6,3 +6,8 @@ build/
 app/build/
 app/release/
 .gradle/
+
+# Signing secrets
+keystore.properties
+*.jks
+*.keystore

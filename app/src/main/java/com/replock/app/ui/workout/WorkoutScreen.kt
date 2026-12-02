@@ -78,6 +78,7 @@ import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
 import com.replock.app.RepLockApplication
+import com.replock.app.data.DailyReset
 import com.replock.app.data.DailyFitnessStats
 import com.replock.app.domain.CoachCue
 import com.replock.app.domain.ExerciseCounter
@@ -144,6 +145,9 @@ fun WorkoutScreen(
     val context = LocalContext.current
     val repository = remember { (context.applicationContext as RepLockApplication).timeBankRepository }
     val coroutineScope = rememberCoroutineScope()
+
+    // New day? Reset the progressive level before this workout's target is shown.
+    LaunchedEffect(Unit) { DailyReset.ensureDailyResetIfNeeded(context) }
 
     var hasCameraPermission by remember {
         mutableStateOf(

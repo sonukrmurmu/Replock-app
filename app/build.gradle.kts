@@ -18,22 +18,30 @@ android {
         versionName = "1.1.0"
     }
 
-    // Release signing. Create RepLock/keystore.properties (never share it) with:
-    //   storeFile=/home/<you>/DaVinci Resolve Media/replock-release.jks
-    //   storePassword=...
-    //   keyAlias=...
-    //   keyPassword=...
-    // Always sign updates with this SAME key: with uninstall protection on,
-    // an APK signed with a different key can't be installed over the old one.
-    val keystorePropsFile = rootProject.file("keystore.properties")
-    if (keystorePropsFile.exists()) {
-        val keystoreProps = Properties().apply { keystorePropsFile.inputStream().use { load(it) } }
+    // Release signing — always the SAME existing key (never generate a new one), so every
+    // `./gradlew assembleRelease` can be installed in place with `adb install -r`.
+    // Passwords are never stored in the project. They come from either:
+    //   - env vars REPLOCK_STORE_PASSWORD / REPLOCK_KEY_PASSWORD (push-update.sh asks for them), or
+    //   - RepLock/keystore.properties (storeFile, storePassword, keyAlias, keyPassword; git-ignored).
+    val keystoreProps = Properties().apply {
+        val f = rootProject.file("keystore.properties")
+        if (f.exists()) f.inputStream().use { load(it) }
+    }
+    val releaseStoreFile = keystoreProps.getProperty("storeFile")
+        ?: System.getenv("REPLOCK_STORE_FILE")
+        ?: "${System.getProperty("user.home")}/DaVinci Resolve Media/replock-release.jks"
+    val releaseStorePassword = keystoreProps.getProperty("storePassword") ?: System.getenv("REPLOCK_STORE_PASSWORD")
+    val releaseKeyAlias = keystoreProps.getProperty("keyAlias") ?: System.getenv("REPLOCK_KEY_ALIAS") ?: "sonu"
+    val releaseKeyPassword = keystoreProps.getProperty("keyPassword")
+        ?: System.getenv("REPLOCK_KEY_PASSWORD")
+        ?: releaseStorePassword
+    if (releaseStorePassword != null && file(releaseStoreFile).exists()) {
         signingConfigs {
             create("release") {
-                storeFile = file(keystoreProps.getProperty("storeFile"))
-                storePassword = keystoreProps.getProperty("storePassword")
-                keyAlias = keystoreProps.getProperty("keyAlias")
-                keyPassword = keystoreProps.getProperty("keyPassword")
+                storeFile = file(releaseStoreFile)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }

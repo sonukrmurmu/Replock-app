@@ -10,7 +10,6 @@ import android.content.Intent
 import android.os.Build
 import android.os.PowerManager
 import android.os.Process
-import android.os.SystemClock
 import android.util.Log
 import com.replock.app.MainActivity
 import com.replock.app.RepLockApplication
@@ -31,9 +30,6 @@ object PowerSaveGuard {
     private const val INTERVAL_MS = 3_500L
     private const val LOOKBACK_MS = 10_000L
     private const val TICK_REQUEST_CODE = 4102
-
-    @Volatile
-    private var lastTickElapsedMs = 0L
 
     fun hasUsageAccess(context: Context): Boolean {
         val appOps = context.getSystemService(AppOpsManager::class.java) ?: return false
@@ -62,8 +58,6 @@ object PowerSaveGuard {
             } catch (e: Exception) {
                 Log.w(TAG, "guard pass failed", e)
             }
-        } else {
-            lastTickElapsedMs = 0L
         }
 
         if (degraded && power?.isInteractive == true) schedule(context) else cancel(context)
@@ -76,19 +70,11 @@ object PowerSaveGuard {
 
         val foreground = currentForegroundPackage(context) ?: return
         if (foreground == context.packageName || foreground !in blocked) {
-            lastTickElapsedMs = 0L
+            FallbackDrain.tick(context, blockedAppActive = false)
             return
         }
 
-        val now = SystemClock.elapsedRealtime()
-        var remaining = repo.earnedSeconds.first()
-        // The accessibility service normally drains the bank; do it here while it is down.
-        if (!AppBlockerService.isConnected && remaining > 0L) {
-            val elapsedSec = if (lastTickElapsedMs == 0L) 0L
-            else ((now - lastTickElapsedMs) / 1000L).coerceIn(0L, 10L)
-            if (elapsedSec > 0L) remaining = repo.consumeSeconds(elapsedSec)
-        }
-        lastTickElapsedMs = now
+        val remaining = FallbackDrain.tick(context, blockedAppActive = true)
 
         if (remaining <= 0L) {
             Log.i(TAG, "blocked app $foreground in foreground with empty bank")
@@ -135,7 +121,6 @@ object PowerSaveGuard {
     }
 
     fun cancel(context: Context) {
-        lastTickElapsedMs = 0L
         context.getSystemService(AlarmManager::class.java)?.cancel(tickIntent(context))
     }
 
